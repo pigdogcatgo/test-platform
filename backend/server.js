@@ -73,7 +73,6 @@ const ipForRequest = (req) => {
   }
   return req.ip || req.socket.remoteAddress || 'unknown';
 };
-const signupLimiter = fixedWindowRateLimit({ limit: 5, windowMs: 15 * 60 * 1000, keyForRequest: (req) => ipForRequest(req) });
 const loginLimiter = fixedWindowRateLimit({ limit: 20, windowMs: 15 * 60 * 1000, keyForRequest: (req) => ipForRequest(req) });
 const PDF_IMPORT_GLOBAL_LIMIT = 12;
 const PDF_IMPORT_GLOBAL_WINDOW_MS = 60 * 60 * 1000;
@@ -184,6 +183,10 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   next();
 });
+app.use(['/api/login', '/api/signup', '/api/me', '/api/admin/teachers'], (_req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  next();
+});
 app.use(express.json());
 
 function demoFeatureDisabled(_req, res, next) {
@@ -260,7 +263,10 @@ const authenticateToken = (req, res, next) => {
     if (err) return res.status(401).json({ error: 'Invalid or expired token' });
     try {
       const result = await pool.query(
-        'SELECT id, username, role, teacher_id, is_active, token_version FROM users WHERE id = $1',
+        `SELECT id, username, role, teacher_id, is_active, token_version,
+                temporary_password_expires_at IS NOT NULL AS must_change_password,
+                temporary_password_expires_at <= clock_timestamp() AS temporary_password_expired
+         FROM users WHERE id = $1`,
         [claims.id]
       );
       const currentUser = result.rows[0];
@@ -271,6 +277,12 @@ const authenticateToken = (req, res, next) => {
       }
       if (DEMO_MODE && !['teacher', 'student'].includes(currentUser.role)) {
         return res.status(403).json({ error: 'Administrator access is disabled on the fictional demo preview.' });
+      }
+      if (currentUser.temporary_password_expired) {
+        return res.status(401).json({ error: 'Temporary password expired. Ask an administrator for a new one.' });
+      }
+      if (currentUser.must_change_password && !(req.path === '/api/me' && ['GET', 'PUT'].includes(req.method))) {
+        return res.status(403).json({ code: 'PASSWORD_CHANGE_REQUIRED', error: 'Choose a new password to continue.' });
       }
       req.user = currentUser;
       next();
@@ -317,68 +329,35 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
-// Teacher signup
-app.post('/api/signup', signupLimiter, async (req, res) => {
-  try {
-    if (DEMO_MODE) {
-      return res.status(403).json({ error: 'Teacher signup is disabled on the fictional demo preview.' });
-    }
-    if (process.env.ENABLE_TEACHER_SIGNUP === 'false') {
-      return res.status(403).json({ error: 'Teacher self-signup is disabled' });
-    }
-    const { username, password } = req.body;
-    if (typeof username !== 'string' || typeof password !== 'string') {
-      return res.status(400).json({ error: 'Username and password required' });
-    }
-    const normalizedUsername = username.trim();
-    if (normalizedUsername.length < 3 || normalizedUsername.length > 50) {
-      return res.status(400).json({ error: 'Username must be between 3 and 50 characters' });
-    }
-    if (Array.from(password).length < 12) {
-      return res.status(400).json({ error: 'Password must be at least 12 characters' });
-    }
-    if (Buffer.byteLength(password, 'utf8') > 72) {
-      return res.status(400).json({ error: 'Password must be at most 72 UTF-8 bytes' });
-    }
-    const passwordHash = await bcrypt.hash(password, 10);
-    const result = await pool.query(
-      'INSERT INTO users (username, password_hash, role) VALUES ($1, $2, $3) RETURNING id, username, role, elo, token_version',
-      [normalizedUsername, passwordHash, 'teacher']
-    );
-    const user = result.rows[0];
-    const token = jwt.sign(
-      { id: user.id, username: user.username, role: user.role, tokenVersion: user.token_version },
-      process.env.JWT_SECRET,
-      { expiresIn: '24h' }
-    );
-    res.status(201).json({
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
-        role: user.role,
-        elo: user.elo
-      }
-    });
-  } catch (error) {
-    if (error.code === '23505') {
-      return res.status(400).json({ error: 'Username already taken' });
-    }
-    console.error('Signup error:', error);
-    res.status(500).json({ error: 'Server error' });
-  }
+// Return account guidance for clients still calling the retired signup route.
+app.post('/api/signup', (_req, res) => {
+  res.status(403).json({ error: 'A platform administrator must create your teacher account.' });
 });
+
+function sendAccountSession(res, user) {
+  const mustChangePassword = user.temporary_password_expires_at != null;
+  const token = jwt.sign(
+    { id: user.id, username: user.username, role: user.role, tokenVersion: user.token_version ?? 0 },
+    process.env.JWT_SECRET,
+    { expiresIn: mustChangePassword ? '30m' : '24h' }
+  );
+  return res.json({
+    token,
+    user: { id: user.id, username: user.username, role: user.role, elo: user.elo, must_change_password: mustChangePassword }
+  });
+}
 
 // Login
 app.post('/api/login', loginLimiter, async (req, res) => {
   try {
-    const { username, password } = req.body;
-    if (typeof username !== 'string' || typeof password !== 'string' || Buffer.byteLength(password, 'utf8') > 72) {
+    const { username, password } = req.body || {};
+    if (typeof username !== 'string' || username.includes('\u0000') || typeof password !== 'string' || Buffer.byteLength(password, 'utf8') > 72) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
     
     const result = await pool.query(
-      'SELECT * FROM users WHERE username = $1',
+      `SELECT *, temporary_password_expires_at <= clock_timestamp() AS temporary_password_expired
+       FROM users WHERE username = $1`,
       [username]
     );
     
@@ -397,21 +376,10 @@ app.post('/api/login', loginLimiter, async (req, res) => {
     }
     
     if (!user.is_active) return res.status(401).json({ error: 'Invalid credentials' });
-    const token = jwt.sign(
-      { id: user.id, username: user.username, role: user.role, tokenVersion: user.token_version ?? 0 },
-      process.env.JWT_SECRET,
-      { expiresIn: '24h' }
-    );
-    
-    res.json({
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
-        role: user.role,
-        elo: user.elo
-      }
-    });
+    if (user.temporary_password_expired) {
+      return res.status(401).json({ error: 'Temporary password expired. Ask an administrator for a new one.' });
+    }
+    return sendAccountSession(res, user);
   } catch (error) {
     console.error('Login error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -422,8 +390,10 @@ app.post('/api/login', loginLimiter, async (req, res) => {
 app.get('/api/me', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      'SELECT id, username, role, elo, teacher_id FROM users WHERE id = $1',
-      [req.user.id]
+      `SELECT id, username, role, elo, teacher_id,
+              temporary_password_expires_at IS NOT NULL AS must_change_password
+       FROM users WHERE id = $1 AND is_active = true AND token_version = $2`,
+      [req.user.id, req.user.token_version]
     );
     const user = result.rows[0];
     if (!user) return res.status(401).json({ error: 'Account no longer exists' });
@@ -459,7 +429,7 @@ app.put('/api/me', authenticateToken, accountUpdateLimiter, async (req, res) => 
     return res.status(400).json({ error: 'Enter your current password to update account settings.' });
   }
   const normalizedUsername = username == null || username === '' ? null : (typeof username === 'string' ? username.trim() : null);
-  if (username != null && username !== '' && (!normalizedUsername || normalizedUsername.length < 3 || normalizedUsername.length > 50)) {
+  if (username != null && username !== '' && (!normalizedUsername || normalizedUsername.length < 3 || normalizedUsername.length > 50 || normalizedUsername.includes('\u0000'))) {
     return res.status(400).json({ error: 'Username must be between 3 and 50 characters.' });
   }
   const passwordRequested = newPassword != null && newPassword !== '';
@@ -472,35 +442,116 @@ app.put('/api/me', authenticateToken, accountUpdateLimiter, async (req, res) => 
   if (passwordRequested && Buffer.byteLength(newPassword, 'utf8') > 72) {
     return res.status(400).json({ error: 'New password must be at most 72 UTF-8 bytes.' });
   }
+  if (req.user.must_change_password && (!passwordRequested || normalizedUsername)) {
+    return res.status(400).json({ error: 'Set your new password first.' });
+  }
   if (!passwordRequested && (!normalizedUsername || normalizedUsername === req.user.username)) {
     return res.status(400).json({ error: 'Enter a new username or a new password.' });
   }
   try {
-    const current = await pool.query('SELECT password_hash FROM users WHERE id = $1 AND is_active = true', [req.user.id]);
-    if (!current.rows[0] || !(await bcrypt.compare(currentPassword, current.rows[0].password_hash))) {
+    const { rows: [current] } = await pool.query(
+      'SELECT password_hash FROM users WHERE id = $1 AND is_active = true AND token_version = $2',
+      [req.user.id, req.user.token_version]
+    );
+    if (!current) return res.status(401).json({ error: 'Session expired. Sign in again.' });
+    if (!(await bcrypt.compare(currentPassword, current.password_hash))) {
       return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+    if (req.user.must_change_password && newPassword === currentPassword) {
+      return res.status(400).json({ error: 'Choose a password different from the temporary password.' });
     }
     const passwordHash = passwordRequested ? await bcrypt.hash(newPassword, 10) : null;
     const updated = await pool.query(
       `UPDATE users
        SET username = COALESCE($1, username),
            password_hash = COALESCE($2, password_hash),
+           temporary_password_expires_at = NULL,
            token_version = token_version + 1
-       WHERE id = $3 AND is_active = true
-       RETURNING id, username, role, elo, token_version`,
-      [normalizedUsername, passwordHash, req.user.id]
+       WHERE id = $3 AND is_active = true AND token_version = $4
+         AND (temporary_password_expires_at IS NULL OR temporary_password_expires_at > clock_timestamp())
+       RETURNING id, username, role, elo, token_version, temporary_password_expires_at`,
+      [normalizedUsername, passwordHash, req.user.id, req.user.token_version]
     );
     const account = updated.rows[0];
-    const token = jwt.sign(
-      { id: account.id, username: account.username, role: account.role, tokenVersion: account.token_version },
-      process.env.JWT_SECRET,
-      { expiresIn: '24h' }
-    );
-    res.json({ token, user: { id: account.id, username: account.username, role: account.role, elo: account.elo } });
+    if (!account) return res.status(401).json({ error: 'Session expired. Sign in again.' });
+    return sendAccountSession(res, account);
   } catch (error) {
     if (error.code === '23505') return res.status(400).json({ error: 'That username is already in use.' });
     console.error('Account settings update error:', error);
     res.status(500).json({ error: 'Could not update account settings.' });
+  }
+});
+
+const teacherAccountLimiter = fixedWindowRateLimit({
+  limit: 60,
+  windowMs: 60 * 60 * 1000,
+  keyForRequest: (req) => `teacher-account:${req.user.id}`,
+});
+
+function requireAccountAdministrator(req, res, next) {
+  if (DEMO_MODE || req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Administrator access required' });
+  }
+  next();
+}
+
+app.get('/api/admin/teachers', authenticateToken, requireAccountAdministrator, async (_req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, username, is_active, temporary_password_expires_at IS NOT NULL AS must_change_password
+       FROM users WHERE role = 'teacher' ORDER BY username`
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error('Teacher account list error:', error);
+    res.status(500).json({ error: 'Could not load teacher accounts.' });
+  }
+});
+
+app.post('/api/admin/teachers', authenticateToken, requireAccountAdministrator, teacherAccountLimiter, async (req, res) => {
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  if (username.length < 3 || username.length > 50 || username.includes('\u0000')) {
+    return res.status(400).json({ error: 'Username must be between 3 and 50 characters.' });
+  }
+  try {
+    const temporaryPassword = randomBytes(18).toString('base64url');
+    const passwordHash = await bcrypt.hash(temporaryPassword, 10);
+    const { rows: [teacher] } = await pool.query(
+      `INSERT INTO users (username, password_hash, role, temporary_password_expires_at)
+       VALUES ($1, $2, 'teacher', clock_timestamp() + INTERVAL '24 hours')
+       RETURNING id, username, temporary_password_expires_at AS "expiresAt"`,
+      [username, passwordHash]
+    );
+    return res.status(201).json({ ...teacher, temporaryPassword });
+  } catch (error) {
+    if (error.code === '23505') return res.status(400).json({ error: 'Username already taken.' });
+    console.error('Teacher account provisioning error:', error);
+    res.status(500).json({ error: 'Could not create the teacher account.' });
+  }
+});
+
+app.post('/api/admin/teachers/:id/reset-password', authenticateToken, requireAccountAdministrator, teacherAccountLimiter, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) {
+    return res.status(400).json({ error: 'Invalid teacher ID.' });
+  }
+  try {
+    const temporaryPassword = randomBytes(18).toString('base64url');
+    const passwordHash = await bcrypt.hash(temporaryPassword, 10);
+    const { rows: [teacher] } = await pool.query(
+      `UPDATE users
+       SET password_hash = $1,
+           temporary_password_expires_at = clock_timestamp() + INTERVAL '24 hours',
+           token_version = token_version + 1
+       WHERE id = $2 AND role = 'teacher' AND is_active = true
+       RETURNING id, username, temporary_password_expires_at AS "expiresAt"`,
+      [passwordHash, id]
+    );
+    if (!teacher) return res.status(404).json({ error: 'Active teacher not found.' });
+    return res.json({ ...teacher, temporaryPassword });
+  } catch (error) {
+    console.error('Teacher password reset error:', error);
+    res.status(500).json({ error: 'Could not reset the teacher password.' });
   }
 });
 

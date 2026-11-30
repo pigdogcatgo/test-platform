@@ -348,19 +348,6 @@ button {
   font-size: 0.86rem;
 }
 
-.auth-switch button {
-  padding: 0.2rem;
-  border: 0;
-  color: #006da6;
-  background: transparent;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.auth-switch button:hover {
-  text-decoration: underline;
-}
-
 .auth-page-footer {
   position: fixed;
   right: 1.25rem;

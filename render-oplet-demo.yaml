@@ -17,8 +17,6 @@ services:
         value: https://mathcounts-oplet-prototype.onrender.com
       - key: CLIENT_IP_HEADER
         value: cf-connecting-ip
-      - key: ENABLE_TEACHER_SIGNUP
-        value: "false"
       - key: DEMO_DATABASE_URL
         sync: false
       - key: DATABASE_SSL_CA_BASE64

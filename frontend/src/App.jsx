@@ -6,6 +6,7 @@ import StudentTestPage from './components/StudentTestPage';
 import { AuthLayout, PasswordField } from './components/AuthLayout';
 import AccessibleDialog from './components/AccessibleDialog';
 import ConfirmationDialog from './components/ConfirmationDialog';
+import ManagedTeachers from './components/ManagedTeachers';
 import DemoBanner from './components/DemoBanner';
 import ProblemCatalogFilters from './components/ProblemCatalogFilters';
 import ProblemDetailPage from './components/ProblemDetailPage';
@@ -73,9 +74,7 @@ const App = () => {
   const [sessionError, setSessionError] = useState(null);
   const [dashboardLoadError, setDashboardLoadError] = useState(null);
   const [loginForm, setLoginForm] = useState({ username: '', password: '' });
-  const [signupForm, setSignupForm] = useState({ username: '', password: '' });
   const [showPassword, setShowPassword] = useState(false);
-  const [showSignupPassword, setShowSignupPassword] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   
@@ -178,11 +177,12 @@ const App = () => {
     setToken(null);
     setUser(null);
     setLoginForm({ username: '', password: '' });
-    setSignupForm({ username: '', password: '' });
     setShowPassword(false);
-    setShowSignupPassword(false);
     setAuthBusy(false);
     setAuthError(typeof message === 'string' ? message : '');
+    setAccountForm({ username: '', currentPassword: '', newPassword: '', confirmPassword: '' });
+    setAccountError('');
+    setAccountNotice('');
     setSubmissionError('');
     setStudentClassEloVisible(true);
     setTeacherSettingsLoading(true);
@@ -347,6 +347,10 @@ const App = () => {
     if (localStorage.getItem('token') !== requestToken) return;
     setSessionError(null);
     setUser(userData);
+    if (userData.must_change_password) {
+      setView('account-settings');
+      return;
+    }
     if (!preserveView) {
       if (userData.role === 'student') {
         setView('student-dashboard');
@@ -616,44 +620,6 @@ const App = () => {
     }
   };
 
-  const handleSignup = async (e) => {
-    e.preventDefault();
-    setAuthError('');
-    setAuthBusy(true);
-    if (!signupForm.username.trim() || !signupForm.password) {
-      setAuthError('Enter a username and password to continue.');
-      setAuthBusy(false);
-      return;
-    }
-    if (Array.from(signupForm.password).length < 12) {
-      setAuthError('Choose a password with at least 12 characters.');
-      setAuthBusy(false);
-      return;
-    }
-    if (new TextEncoder().encode(signupForm.password).length > 72) {
-      setAuthError('That password is too long. Use no more than 72 UTF-8 bytes.');
-      setAuthBusy(false);
-      return;
-    }
-    try {
-      const { data } = await axios.post(`${API_URL}/api/signup`, signupForm);
-      clearDashboardData();
-      localStorage.setItem('token', data.token);
-      setToken(data.token);
-      setUser(data.user);
-      setSessionError(null);
-      setDashboardLoadError(null);
-      setView('loading');
-      setSignupForm({ username: '', password: '' });
-      setLoginForm({ username: '', password: '' });
-      setShowPassword(false);
-    } catch (error) {
-      setAuthError(error.response?.data?.error || 'Signup failed. Please try again.');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
   const startTest = async (test) => {
     if (startingTestId !== null) return;
     setStartTestError('');
@@ -794,12 +760,15 @@ const App = () => {
       if (accountForm.username.trim()) payload.username = accountForm.username.trim();
       if (accountForm.newPassword) payload.newPassword = accountForm.newPassword;
       const { data } = await api.put('/api/me', payload);
+      if (localStorage.getItem('token') !== token) return;
       localStorage.setItem('token', data.token);
       setToken(data.token);
       setUser(data.user);
       setAccountForm({ username: '', currentPassword: '', newPassword: '', confirmPassword: '' });
-      setAccountNotice('Account settings saved. Other signed-in sessions have been closed.');
+      if (user.must_change_password) setView('loading');
+      else setAccountNotice('Account settings saved. Other signed-in sessions have been closed.');
     } catch (error) {
+      if (localStorage.getItem('token') !== token) return;
       if (error.response?.status === 401 && error.response?.data?.error !== 'Current password is incorrect.') {
         handleLogout('Your session expired. Sign in again to continue.');
         return;
@@ -1002,43 +971,7 @@ if (view === 'login') {
             <PasswordField id="login-password" value={loginForm.password} onChange={e => setLoginForm({ ...loginForm, password: e.target.value })} autoComplete="current-password" visible={showPassword} onToggle={() => setShowPassword(value => !value)} />
             <button type="submit" className="auth-primary-button" disabled={authBusy}>{authBusy ? 'Signing in…' : 'Sign in'}</button>
           </form>
-          {!DEMO_MODE && <p className="auth-switch">New teacher? <button type="button" onClick={() => { setAuthError(''); setView('signup'); }}>Create an account</button></p>}
-        </div>
-      </AuthLayout>
-    </>
-  );
-}
-
-if (view === 'signup') {
-  return (
-    <>
-      <DemoBanner />
-      <AuthLayout demoMode={DEMO_MODE}>
-        <div className="auth-card">
-          {DEMO_MODE ? (
-            <>
-              <p className="auth-kicker">Shared preview</p>
-              <h1>Teacher signup is off</h1>
-              <p className="auth-subtitle">Use the fictional teacher or student credentials supplied with this preview.</p>
-              <button type="button" className="auth-primary-button w-full" onClick={() => setView('login')}>Back to sign in</button>
-            </>
-          ) : (
-            <>
-              <p className="auth-kicker">Teacher access</p>
-              <h1>Create your account</h1>
-              <p className="auth-subtitle">Set up a space for your team and practice sessions.</p>
-              {authError && <div className="auth-alert" role="alert">{authError}</div>}
-              <form onSubmit={handleSignup} className="auth-form">
-                <div className="auth-field">
-                  <label htmlFor="signup-username">Username</label>
-                  <input id="signup-username" name="username" type="text" autoComplete="username" value={signupForm.username} onChange={e => setSignupForm({ ...signupForm, username: e.target.value })} required />
-                </div>
-                <PasswordField id="signup-password" value={signupForm.password} onChange={e => setSignupForm({ ...signupForm, password: e.target.value })} autoComplete="new-password" visible={showSignupPassword} onToggle={() => setShowSignupPassword(value => !value)} minLength={12} hint="Use at least 12 characters. A longer passphrase is easier to remember and harder to guess." />
-                <button type="submit" className="auth-primary-button" disabled={authBusy}>{authBusy ? 'Creating account…' : 'Create teacher account'}</button>
-              </form>
-              <p className="auth-switch">Already have an account? <button type="button" onClick={() => { setAuthError(''); setView('login'); }}>Sign in</button></p>
-            </>
-          )}
+          {!DEMO_MODE && <p className="auth-switch">Need an account or help signing in? Students can ask their teacher. Teachers can ask the platform administrator.</p>}
         </div>
       </AuthLayout>
     </>
@@ -1964,38 +1897,39 @@ if (view === 'student-profile' && user) {
 }
 
 if (view === 'account-settings' && user) {
+  const mustChangePassword = user.must_change_password === true;
   return (
     <main className="min-h-screen bg-[#f1f6fd] px-4 py-8 sm:px-6">
       <div className="mx-auto max-w-2xl">
         <DemoBanner />
         <section className="rounded-2xl bg-white p-6 shadow sm:p-8">
-          <button type="button" onClick={() => { setView(accountReturnView); setAccountNotice(''); }} className="mb-5 text-sm font-medium text-[#2a61ba] hover:underline">← Back</button>
+          <button type="button" onClick={mustChangePassword ? handleLogout : () => { setView(accountReturnView); setAccountNotice(''); }} className="mb-5 text-sm font-medium text-[#2a61ba] hover:underline">{mustChangePassword ? 'Sign out' : '← Back'}</button>
           <p className="text-sm font-semibold uppercase tracking-wide text-[#2a61ba]">Account</p>
-          <h1 className="mt-1 text-2xl font-bold text-gray-900">Account settings</h1>
-          <p className="mt-2 text-sm leading-6 text-gray-600">Signed in as <strong>{user.username}</strong>. Verify your current password to change your username or password.</p>
+          <h1 className="mt-1 text-2xl font-bold text-gray-900">{mustChangePassword ? 'Set your password' : 'Account settings'}</h1>
+          <p className="mt-2 text-sm leading-6 text-gray-600">Signed in as <strong>{user.username}</strong>. {mustChangePassword ? 'Enter your temporary password and choose a new password to continue.' : 'Verify your current password to change your username or password.'}</p>
           {accountNotice && <p role="status" className="mt-5 rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-900">{accountNotice}</p>}
           <form onSubmit={saveAccountSettings} className="mt-6 space-y-5">
-            <div>
+            {!mustChangePassword && <div>
               <label htmlFor="account-username" className="mb-1.5 block text-sm font-medium text-gray-700">New username <span className="font-normal text-gray-500">(optional)</span></label>
               <input id="account-username" autoComplete="username" minLength={3} maxLength={50} value={accountForm.username} onChange={event => setAccountForm({ ...accountForm, username: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" placeholder={user.username} />
-            </div>
+            </div>}
             <div>
-              <label htmlFor="account-current-password" className="mb-1.5 block text-sm font-medium text-gray-700">Current password</label>
+              <label htmlFor="account-current-password" className="mb-1.5 block text-sm font-medium text-gray-700">{mustChangePassword ? 'Temporary password' : 'Current password'}</label>
               <input id="account-current-password" type="password" autoComplete="current-password" required value={accountForm.currentPassword} onChange={event => setAccountForm({ ...accountForm, currentPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
             </div>
             <div className="grid gap-5 sm:grid-cols-2">
               <div>
-                <label htmlFor="account-new-password" className="mb-1.5 block text-sm font-medium text-gray-700">New password <span className="font-normal text-gray-500">(optional)</span></label>
-                <input id="account-new-password" type="password" autoComplete="new-password" minLength={12} value={accountForm.newPassword} onChange={event => setAccountForm({ ...accountForm, newPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
+                <label htmlFor="account-new-password" className="mb-1.5 block text-sm font-medium text-gray-700">New password {!mustChangePassword && <span className="font-normal text-gray-500">(optional)</span>}</label>
+                <input id="account-new-password" type="password" autoComplete="new-password" minLength={12} required={mustChangePassword} value={accountForm.newPassword} onChange={event => setAccountForm({ ...accountForm, newPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
                 <p className="mt-1 text-xs text-gray-500">Use at least 12 characters.</p>
               </div>
               <div>
                 <label htmlFor="account-confirm-password" className="mb-1.5 block text-sm font-medium text-gray-700">Confirm new password</label>
-                <input id="account-confirm-password" type="password" autoComplete="new-password" value={accountForm.confirmPassword} onChange={event => setAccountForm({ ...accountForm, confirmPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
+                <input id="account-confirm-password" type="password" autoComplete="new-password" required={mustChangePassword} value={accountForm.confirmPassword} onChange={event => setAccountForm({ ...accountForm, confirmPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
               </div>
             </div>
             {accountError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{accountError}</p>}
-            <button type="submit" disabled={accountBusy || !accountForm.currentPassword || (!accountForm.username.trim() && !accountForm.newPassword)} className="w-full rounded-lg bg-[#2a61ba] px-4 py-3 font-semibold text-white hover:bg-[#20529f] disabled:cursor-not-allowed disabled:opacity-50">{accountBusy ? 'Saving…' : 'Save account settings'}</button>
+            <button type="submit" disabled={accountBusy || !accountForm.currentPassword || (!accountForm.username.trim() && !accountForm.newPassword)} className="w-full rounded-lg bg-[#2a61ba] px-4 py-3 font-semibold text-white hover:bg-[#20529f] disabled:cursor-not-allowed disabled:opacity-50">{accountBusy ? 'Saving…' : (mustChangePassword ? 'Set password' : 'Save account settings')}</button>
           </form>
         </section>
       </div>
@@ -2288,6 +2222,10 @@ if (view === 'create-test' && user) {
   );
 }
 
+if (view === 'manage-teachers' && user?.role === 'admin' && !DEMO_MODE) {
+  return <ManagedTeachers api={api} onBack={() => setView('admin-dashboard')} />;
+}
+
 if (activeProblemId && user && (user.role === 'teacher' || user.role === 'admin')) {
   return <ProblemDetailPage problemId={activeProblemId} api={api} token={token} onBack={closeProblemView} />;
 }
@@ -2305,6 +2243,9 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
             {isTeacherAdmin ? 'Team Problem Bank' : 'Admin Portal'}
           </h1>
           <div className="flex flex-wrap gap-4">
+            {user.role === 'admin' && !DEMO_MODE && (
+              <button type="button" onClick={() => setView('manage-teachers')} className="text-sm text-[#2a61ba] hover:underline">Manage teachers</button>
+            )}
             {isTeacherAdmin && (
               <button
                 onClick={() => setView('teacher-dashboard')}

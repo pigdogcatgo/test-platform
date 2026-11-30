@@ -60,8 +60,7 @@ export async function insertImageUpload(client, { data, filename, contentType, c
     await client.query('SELECT pg_advisory_xact_lock($1::integer, $2::integer)', [UPLOAD_QUOTA_LOCK_NAMESPACE, createdBy]);
   }
 
-  // A platform-wide cap keeps public teacher signup from multiplying the
-  // per-teacher allowance until the free database runs out of room.
+  // A platform-wide cap limits total storage across all teacher accounts.
   const platformStored = await client.query(
     `SELECT COALESCE(SUM(octet_length(u.data)), 0)::bigint AS bytes
      FROM uploads u
