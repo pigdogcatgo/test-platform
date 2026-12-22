@@ -4,4 +4,5 @@ node_modules/
 .DS_Store
 backend/uploads/
 backend/test-import.pdf
+backend/.licensed-catalog/
 e2e-login-failed.png

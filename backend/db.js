@@ -1,5 +1,6 @@
 import pg from 'pg';
 import dotenv from 'dotenv';
+import { readFileSync } from 'node:fs';
 import { createSecureContext } from 'node:tls';
 import { randomBytes } from 'crypto';
 import { DEMO_CATALOG } from './demoCatalog.js';
@@ -8,6 +9,7 @@ import { inferCatalogMetadata } from './catalogMetadata.js';
 dotenv.config();
 
 const { Pool } = pg;
+const databaseAccessSql = readFileSync(new URL('./database-access.sql', import.meta.url), 'utf8');
 
 function configuredDatabaseCa() {
   const encoded = process.env.DATABASE_SSL_CA_BASE64?.trim();
@@ -60,6 +62,9 @@ if (isDemoMode && !isProduction) {
 if (isDemoMode && !process.env.DEMO_DATABASE_URL) {
   throw new Error('DEMO_MODE=true requires DEMO_DATABASE_URL; DATABASE_URL is never used as a fallback');
 }
+if (isProduction && !isDemoMode && !process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL is required in production');
+}
 
 if (isDemoMode && process.env.DATABASE_URL) {
   const demoUrl = new URL(productionDatabaseUrl(process.env.DEMO_DATABASE_URL));
@@ -81,8 +86,51 @@ const databaseSsl = isProduction
 
 const pool = new Pool({
   connectionString: databaseUrl,
-  ssl: databaseSsl
+  ssl: databaseSsl,
+  connectionTimeoutMillis: 5_000
 });
+
+pool.on('error', (error) => {
+  console.error('Idle database connection lost', { code: error.code ?? 'unknown' });
+});
+
+export async function snapshotTestProblems(client, testId, problemIds) {
+  await client.query(
+    `INSERT INTO test_problem_snapshots
+       (test_id, problem_id, question, answer, image_url, image_alt, image_is_statement, source, answer_format, answer_decimals, answer_unit)
+     SELECT $1, id, question, answer, image_url, image_alt, image_is_statement, source,
+            COALESCE(answer_format, 'equivalent'), answer_decimals, answer_unit
+     FROM problems WHERE id = ANY($2::int[])`,
+    [testId, problemIds]
+  );
+}
+
+export async function addReviewedSolution(client, problem, {
+  solution, origin, rightsReference, reviewerId = null, sourceUrl = null, sourcePages = null, editorialNote = null, images = [],
+}) {
+  const { rows: [row] } = await client.query(
+    `INSERT INTO problem_solutions
+       (problem_id, problem_version, solution, origin, rights_reference, reviewed_by, source_url, source_pages, editorial_note)
+     VALUES ($1, problem_solution_version($2, $3, $4, $5, $6), $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (problem_id, problem_version) DO UPDATE SET
+       solution = EXCLUDED.solution, origin = EXCLUDED.origin, rights_reference = EXCLUDED.rights_reference,
+       reviewed_by = EXCLUDED.reviewed_by, reviewed_at = CURRENT_TIMESTAMP,
+       source_url = EXCLUDED.source_url, source_pages = EXCLUDED.source_pages, editorial_note = EXCLUDED.editorial_note
+     WHERE problem_solutions.origin = 'ai_written' AND EXCLUDED.origin = 'official'
+     RETURNING problem_version`,
+    [problem.id, problem.question, problem.answer, problem.image_url, problem.source, problem.image_alt,
+      solution, origin, rightsReference, reviewerId, sourceUrl, sourcePages, editorialNote]
+  );
+  if (!row) return false;
+  for (const [position, image] of images.entries()) {
+    await client.query(
+      `INSERT INTO problem_solution_images (problem_id, problem_version, position, alt, data)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [problem.id, row.problem_version, position, image.alt, image.data]
+    );
+  }
+  return true;
+}
 
 // Database initialization
 export async function initDatabase() {
@@ -121,13 +169,6 @@ export async function initDatabase() {
       console.warn('Migration Target sequence (non-fatal):', migErr.message);
     }
     try {
-      await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS solutions_link TEXT');
-      await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS answers_released BOOLEAN DEFAULT false');
-      console.log('Tests solutions_link and answers_released columns ensured');
-    } catch (migErr) {
-      console.warn('Migration solutions_link/answers_released (non-fatal):', migErr.message);
-    }
-    try {
       await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS source TEXT');
       console.log('Problems source column ensured');
     } catch (migErr) {
@@ -143,67 +184,6 @@ export async function initDatabase() {
     } catch (migErr) {
       console.warn('Migration answer to TEXT (non-fatal):', migErr.message);
     }
-    try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS folders (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(200) NOT NULL,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
-      await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES folders(id)');
-      console.log('Folders table and problems.folder_id ensured');
-    } catch (migErr) {
-      console.warn('Migration folders (non-fatal):', migErr.message);
-    }
-    try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS tags (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(100) NOT NULL UNIQUE,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS problem_tags (
-          problem_id INTEGER REFERENCES problems(id) ON DELETE CASCADE,
-          tag_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,
-          PRIMARY KEY (problem_id, tag_id)
-        )
-      `);
-      console.log('Tags and problem_tags tables ensured');
-    } catch (migErr) {
-      console.warn('Migration tags (non-fatal):', migErr.message);
-    }
-    try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS student_tag_elo (
-          user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-          tag_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,
-          elo INTEGER NOT NULL DEFAULT 1500,
-          PRIMARY KEY (user_id, tag_id)
-        )
-      `);
-      await client.query('ALTER TABLE student_tag_elo ADD COLUMN IF NOT EXISTS attempt_count INTEGER DEFAULT 0');
-      console.log('student_tag_elo table ensured');
-    } catch (migErr) {
-      console.warn('Migration student_tag_elo (non-fatal):', migErr.message);
-    }
-    try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS uploads (
-          id SERIAL PRIMARY KEY,
-          data TEXT NOT NULL,
-          filename VARCHAR(255) NOT NULL,
-          content_type VARCHAR(100) NOT NULL,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
-      console.log('Uploads table ensured');
-    } catch (migErr) {
-      console.warn('Migration uploads (non-fatal):', migErr.message);
-    }
-
     await client.query('BEGIN');
     
     // Users table
@@ -225,13 +205,31 @@ export async function initDatabase() {
     await client.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0');
     await client.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS temporary_password_expires_at TIMESTAMPTZ');
     await client.query(`
+      CREATE TABLE IF NOT EXISTS revoked_auth_sessions (
+        token_hash CHAR(64) PRIMARY KEY,
+        expires_at TIMESTAMPTZ NOT NULL
+      )
+    `);
+    await client.query('CREATE INDEX IF NOT EXISTS revoked_auth_sessions_expiry ON revoked_auth_sessions(expires_at)');
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS account_audit_events (
+        id BIGSERIAL PRIMARY KEY,
+        actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        subject_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        action TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await client.query(`
       CREATE TABLE IF NOT EXISTS teacher_settings (
         teacher_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
         student_class_elo_visible BOOLEAN NOT NULL DEFAULT false,
+        student_personal_elo_visible BOOLEAN NOT NULL DEFAULT false,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       )
     `);
     await client.query('ALTER TABLE teacher_settings ALTER COLUMN student_class_elo_visible SET DEFAULT false');
+    await client.query('ALTER TABLE teacher_settings ADD COLUMN IF NOT EXISTS student_personal_elo_visible BOOLEAN NOT NULL DEFAULT false');
     await client.query(`
       CREATE TABLE IF NOT EXISTS demo_instance (
         singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton = true),
@@ -268,24 +266,24 @@ export async function initDatabase() {
       )
     `);
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES folders(id)');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)');
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS catalog_formats TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[]');
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS difficulty SMALLINT');
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS year_block VARCHAR(50)');
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS year INTEGER');
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS level VARCHAR(50)');
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS round VARCHAR(50)');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ');
     await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS problem_number INTEGER');
-    await client.query(`
-      ALTER TABLE problems
-        ADD COLUMN IF NOT EXISTS image_alt TEXT,
-        ADD COLUMN IF NOT EXISTS image_is_statement BOOLEAN NOT NULL DEFAULT false,
-        ADD COLUMN IF NOT EXISTS answer_format TEXT,
-        ADD COLUMN IF NOT EXISTS answer_decimals SMALLINT,
-        ADD COLUMN IF NOT EXISTS answer_unit TEXT,
-        ADD COLUMN IF NOT EXISTS rights_basis TEXT,
-        ADD COLUMN IF NOT EXISTS rights_reference TEXT,
-        ADD COLUMN IF NOT EXISTS rights_reviewed_at TIMESTAMPTZ
-    `);
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS image_alt TEXT');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS image_is_statement BOOLEAN NOT NULL DEFAULT false');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS answer_format TEXT');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS answer_decimals SMALLINT');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS answer_unit TEXT');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS rights_basis TEXT');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS rights_reference TEXT');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS rights_reviewed_at TIMESTAMPTZ');
+    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS rights_reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL');
     const metadataRows = await client.query(`
       SELECT p.id, p.source, f.name AS folder_name
       FROM problems p LEFT JOIN folders f ON f.id = p.folder_id
@@ -298,6 +296,39 @@ export async function initDatabase() {
         [inferred.year, inferred.level, inferred.round, inferred.problemNumber, problem.id]
       );
     }
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS tags (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(100) NOT NULL UNIQUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS problem_tags (
+        problem_id INTEGER REFERENCES problems(id) ON DELETE CASCADE,
+        tag_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,
+        PRIMARY KEY (problem_id, tag_id)
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS student_tag_elo (
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        tag_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,
+        elo INTEGER NOT NULL DEFAULT 1500,
+        PRIMARY KEY (user_id, tag_id)
+      )
+    `);
+    await client.query('ALTER TABLE student_tag_elo ADD COLUMN IF NOT EXISTS attempt_count INTEGER DEFAULT 0');
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS uploads (
+        id SERIAL PRIMARY KEY,
+        data TEXT NOT NULL,
+        filename VARCHAR(255) NOT NULL,
+        content_type VARCHAR(100) NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
     
     // Tests table (problem_elo_snapshot = frozen ELOs for this test so all students see same difficulties)
     await client.query(`
@@ -316,6 +347,15 @@ export async function initDatabase() {
     await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN NOT NULL DEFAULT false');
     await client.query("ALTER TABLE tests ADD COLUMN IF NOT EXISTS test_type VARCHAR(20) DEFAULT 'sprint'");
     await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS problem_elo_snapshot JSONB');
+    await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS answers_released BOOLEAN DEFAULT false');
+    await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS solutions_posted BOOLEAN NOT NULL DEFAULT false');
+    await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS roster_frozen BOOLEAN NOT NULL DEFAULT false');
+    await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS contest_format BOOLEAN NOT NULL DEFAULT false');
+    await client.query("ALTER TABLE tests ADD COLUMN IF NOT EXISTS due_time_zone TEXT NOT NULL DEFAULT 'UTC'");
+    await client.query(`
+      ALTER TABLE tests ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ
+        GENERATED ALWAYS AS ((due_date + 1)::timestamp AT TIME ZONE due_time_zone) STORED
+    `);
     // Ensure Target sequencing exists on fresh databases as well as upgrades;
     // the earlier best-effort migration runs before this table is created.
     await client.query('ALTER TABLE tests ADD COLUMN IF NOT EXISTS target_sequence_id UUID');
@@ -323,6 +363,82 @@ export async function initDatabase() {
     await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS tests_target_sequence_stage_unique
                         ON tests(target_sequence_id, target_stage)
                         WHERE target_sequence_id IS NOT NULL`);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS test_problem_snapshots (
+        test_id INTEGER NOT NULL REFERENCES tests(id) ON DELETE CASCADE,
+        problem_id INTEGER NOT NULL REFERENCES problems(id) ON DELETE RESTRICT,
+        question TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        image_url TEXT,
+        source TEXT,
+        PRIMARY KEY (test_id, problem_id)
+      )
+    `);
+    await client.query('CREATE INDEX IF NOT EXISTS test_problem_snapshots_problem_id_idx ON test_problem_snapshots(problem_id)');
+    await client.query('CREATE INDEX IF NOT EXISTS test_problem_snapshots_image_url_idx ON test_problem_snapshots(image_url) WHERE image_url IS NOT NULL');
+    await client.query('ALTER TABLE test_problem_snapshots ADD COLUMN IF NOT EXISTS image_alt TEXT');
+    await client.query('ALTER TABLE test_problem_snapshots ADD COLUMN IF NOT EXISTS image_is_statement BOOLEAN NOT NULL DEFAULT false');
+    await client.query("ALTER TABLE test_problem_snapshots ADD COLUMN IF NOT EXISTS answer_format TEXT NOT NULL DEFAULT 'equivalent'");
+    await client.query('ALTER TABLE test_problem_snapshots ALTER COLUMN answer_format DROP NOT NULL');
+    await client.query('ALTER TABLE test_problem_snapshots ADD COLUMN IF NOT EXISTS answer_decimals SMALLINT');
+    await client.query('ALTER TABLE test_problem_snapshots ADD COLUMN IF NOT EXISTS answer_unit TEXT');
+    await client.query(`
+      CREATE OR REPLACE FUNCTION problem_solution_version(
+        statement text, answer text, image_url text, source text, image_description text
+      ) RETURNS bytea LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path TO pg_catalog AS $function$
+        SELECT sha256(convert_to(jsonb_build_array(statement, answer, image_url, source, image_description)::text, 'UTF8'))
+      $function$
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS problem_solutions (
+        problem_id INTEGER NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+        problem_version BYTEA NOT NULL,
+        solution TEXT NOT NULL CHECK (length(btrim(solution)) BETWEEN 1 AND 12000),
+        rights_reference TEXT NOT NULL CHECK (length(btrim(rights_reference)) BETWEEN 1 AND 500),
+        reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (problem_id, problem_version)
+      )
+    `);
+    await client.query('ALTER TABLE problem_solutions ALTER COLUMN solution DROP NOT NULL');
+    await client.query(`
+      ALTER TABLE problem_solutions
+        ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'project'
+          CHECK (origin IN ('project', 'official', 'ai_written')),
+        ADD COLUMN IF NOT EXISTS source_url TEXT,
+        ADD COLUMN IF NOT EXISTS source_pages SMALLINT[],
+        ADD COLUMN IF NOT EXISTS editorial_note TEXT CHECK (length(btrim(editorial_note)) BETWEEN 1 AND 600)
+    `);
+    await client.query(`
+      UPDATE problem_solutions SET origin = 'ai_written'
+      WHERE origin = 'project' AND rights_reference = 'Project-authored worked solution' AND reviewed_by IS NULL
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS problem_solution_images (
+        problem_id INTEGER NOT NULL,
+        problem_version BYTEA NOT NULL,
+        position SMALLINT NOT NULL CHECK (position BETWEEN 0 AND 5),
+        alt TEXT NOT NULL CHECK (length(btrim(alt)) BETWEEN 1 AND 4000),
+        data BYTEA NOT NULL CHECK (octet_length(data) BETWEEN 8 AND 2097152),
+        PRIMARY KEY (problem_id, problem_version, position),
+        FOREIGN KEY (problem_id, problem_version)
+          REFERENCES problem_solutions(problem_id, problem_version) ON DELETE CASCADE
+      )
+    `);
+    await client.query(`
+      INSERT INTO test_problem_snapshots
+        (test_id, problem_id, question, answer, image_url, image_alt, image_is_statement, source,
+         answer_format, answer_decimals, answer_unit)
+      SELECT t.id, p.id, p.question, p.answer, p.image_url, p.image_alt, p.image_is_statement, p.source,
+             p.answer_format, p.answer_decimals, p.answer_unit
+      FROM tests t
+      CROSS JOIN LATERAL UNNEST(t.problem_ids) AS assigned(problem_id)
+      JOIN problems p ON p.id = assigned.problem_id AND (p.created_by IS NULL OR p.created_by = t.created_by)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM test_problem_snapshots s WHERE s.test_id = t.id AND s.problem_id = p.id
+      )
+      ON CONFLICT DO NOTHING
+    `);
 
     // Private, rights-attested source documents. Keep the original available
     // only to the owning teacher and store a separate question-pages-only copy
@@ -395,6 +511,7 @@ export async function initDatabase() {
       )
     `);
     await client.query('ALTER TABLE test_attempts ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN NOT NULL DEFAULT false');
+    await client.query('CREATE INDEX IF NOT EXISTS test_attempts_student_completed_idx ON test_attempts(student_id, completed_at DESC)');
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS test_sessions (
@@ -418,6 +535,22 @@ export async function initDatabase() {
     await client.query('ALTER TABLE test_sessions ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ');
     await client.query('ALTER TABLE test_sessions ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ');
     await client.query('ALTER TABLE test_sessions ADD COLUMN IF NOT EXISTS resume_approved BOOLEAN NOT NULL DEFAULT false');
+    await client.query('ALTER TABLE test_sessions ADD COLUMN IF NOT EXISTS session_revision INTEGER NOT NULL DEFAULT 0');
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS test_roster (
+        test_id INTEGER NOT NULL REFERENCES tests(id) ON DELETE CASCADE,
+        student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (test_id, student_id)
+      )
+    `);
+    await client.query('CREATE INDEX IF NOT EXISTS test_roster_student_id_idx ON test_roster(student_id, test_id)');
+    await client.query(`
+      INSERT INTO test_roster (test_id, student_id)
+      SELECT t.id, u.id FROM tests t JOIN users u ON u.teacher_id = t.created_by AND u.role = 'student'
+      WHERE NOT t.roster_frozen
+      ON CONFLICT DO NOTHING
+    `);
+    await client.query('UPDATE tests SET roster_frozen = true WHERE NOT roster_frozen');
     await client.query(`
       UPDATE test_sessions
       SET last_activity_at = COALESCE(last_activity_at, clock_timestamp()),
@@ -444,6 +577,7 @@ export async function initDatabase() {
       )
     `);
     await client.query('ALTER TABLE elo_history ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN NOT NULL DEFAULT false');
+    await client.query('CREATE INDEX IF NOT EXISTS elo_history_user_idx ON elo_history(user_id)');
 
     // Ensure problem_id FK cascades on delete (so sample problems can be deleted)
     await client.query(`
@@ -455,12 +589,12 @@ export async function initDatabase() {
       FOREIGN KEY (problem_id) REFERENCES problems(id) ON DELETE CASCADE
     `);
     
+    await client.query(databaseAccessSql);
     await client.query('COMMIT');
     console.log('Database tables created successfully');
 
     // Migrations that need users to exist (run after main schema)
     await client.query('ALTER TABLE folders ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)');
-    await client.query('ALTER TABLE problems ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)');
     await client.query('ALTER TABLE tags ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)');
     await client.query('ALTER TABLE uploads ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id)');
     await client.query('ALTER TABLE tags DROP CONSTRAINT IF EXISTS tags_name_key');
@@ -651,6 +785,9 @@ export async function seedDatabase() {
         [baselineProblemIds, teacherId, JSON.stringify(baselineSnapshot)]
       );
       const baselineTestId = baselineTest.rows[0].id;
+      await snapshotTestProblems(client, baselineTestId, baselineProblemIds);
+      await client.query('INSERT INTO test_roster (test_id, student_id) SELECT $1, UNNEST($2::int[])', [baselineTestId, Object.values(studentIdByUsername)]);
+      await client.query('UPDATE tests SET roster_frozen = true WHERE id = $1', [baselineTestId]);
       const correctnessByStudent = [
         [true, true, true, false, true, true, false, true],
         [true, false, true, true, false, true, true, true],
@@ -724,49 +861,110 @@ export async function seedDatabase() {
       return;
     }
 
-    // Rights attestation and source references are recorded in
-    // backend/PROBLEM_CONTENT_RIGHTS.md. Keep these samples out of the isolated demo DB.
+    // The rights record covers the licensed problems and the original practice
+    // questions. The isolated preview uses its own catalog.
     const licensedNationalSprintSamples = [
       {
         number: 1,
         question: 'No matter where Sasha is in the country, the pre-tax price of a cup of coffee at a particular coffee retailer is always $4.00. However, sales tax varies by region. In Atlanta there is a 7.5% sales tax, while in Chicago there is a 10.25% sales tax. How many cents more does Sasha pay when she buys the coffee in Chicago than when she buys it in Atlanta?',
         answer: '11',
+        solution: 'The tax rates differ by 2.75 percentage points. Multiply 4 dollars by 0.0275 to get 0.11 dollars, so Sasha pays 11 cents more in Chicago.',
       },
       {
         number: 2,
         question: 'Hans is staying at a hotel that has five floors, numbered 1 through 5, and 10 rooms per floor, numbered 1 through 10. Hans forgets where his room is, but knows that it is on an even numbered floor and the room number is divisible by 4. If Hans randomly chooses a room he knows might be his room, what is the probability that Hans chooses the correct room? Express your answer as a common fraction.',
         answer: '1/4',
+        solution: 'Only floors 2 and 4 are possible. On each of those floors, only rooms 4 and 8 have numbers divisible by 4. That gives 2 × 2 = 4 equally likely rooms, and exactly one is his. The probability is 1/4.',
       },
       {
         number: 3,
         question: 'If an inchworm travels 1 inch every 2 seconds, how many feet will it travel in 1 hour?',
         answer: '150',
+        solution: 'In 3,600 seconds the inchworm travels 3,600 ÷ 2 = 1,800 inches. Divide by 12 inches per foot to get 150 feet.',
       },
       {
         number: 4,
         question: 'If the five-digit number 46A81 is divisible by 9, what digit does A represent?',
         answer: '8',
+        solution: 'A number is divisible by 9 when its digit sum is a multiple of 9. The known digits sum to 4 + 6 + 8 + 1 = 19. As the missing digit ranges from 0 to 9, the total ranges from 19 to 28. The only multiple of 9 in that interval is 27, so A = 27 − 19 = 8.',
       },
       {
         number: 5,
         question: 'Leonardo has a cylindrical box of height 10 cm and radius 15 cm. He paints the top and bottom circular faces of his box green, and the lateral surface red. What is the ratio of green-painted area to red-painted area on his box?',
         answer: '3/2',
+        solution: 'The two circular faces have total area 2π(15)² = 450π square centimeters. The side unrolls into a rectangle with width 2π(15) and height 10, so its area is 300π square centimeters. The ratio is 450π ÷ 300π = 3/2.',
       },
+    ];
+    const originalPractice = [
+      {
+        number: 1,
+        topic: 'Geometry',
+        question: 'A rectangular garden has a perimeter of 68 meters. Its length is 4 meters more than twice its width. What is the area of the garden in square meters?',
+        answer: '240',
+        solution: 'The length and width add to half the perimeter, or 34 meters. If the width is w, the length is 2w + 4, so 3w + 4 = 34. The width is 10 meters and the length is 24 meters. Their product is 240 square meters.',
+      },
+      {
+        number: 2,
+        topic: 'Number Theory',
+        question: 'How many positive integers less than 100 are divisible by exactly one of 4 and 6?',
+        answer: '24',
+        solution: 'There are 24 multiples of 4 and 16 multiples of 6 below 100. The 8 multiples of 12 are counted in both groups and belong in neither, so remove them twice. This leaves 24 + 16 − 2 × 8 = 24.',
+      },
+      {
+        number: 3,
+        topic: 'Probability',
+        question: 'A box holds four red tiles numbered 1 through 4 and four blue tiles numbered 1 through 4. Two tiles are drawn at random without replacement. What is the probability that the tiles have different colors and the same number? Express your answer as a reduced fraction.',
+        answer: '1/7',
+        solution: 'There are 8 × 7 ÷ 2 = 28 unordered pairs of tiles. Each of the four numbers gives exactly one pair with one red and one blue tile bearing that number. The probability is 4/28 = 1/7.',
+      },
+    ];
+    const starterProblems = [
+      ...licensedNationalSprintSamples.map(sample => ({
+        ...sample,
+        topic: '',
+        source: `2022 MATHCOUNTS National Competition, Sprint Round, Problem ${sample.number}`,
+        year: 2022,
+        level: 'Nationals',
+        round: 'Sprint',
+        answerFormat: [2, 5].includes(sample.number) ? 'reduced_fraction' : 'integer',
+      })),
+      ...(process.env.ENABLE_ORIGINAL_STARTER_PROBLEMS === 'false' ? [] : originalPractice).map(problem => ({
+        ...problem,
+        source: `Original practice, Problem ${problem.number}`,
+        year: null,
+        level: null,
+        round: null,
+        answerFormat: problem.number === 3 ? 'reduced_fraction' : 'integer',
+      })),
     ];
     await client.query('BEGIN');
     try {
       // Serialize this idempotent seed across service instances during deploys.
       await client.query('SELECT pg_advisory_xact_lock(20221105)');
-      for (const sample of licensedNationalSprintSamples) {
-        const source = `2022 MATHCOUNTS National Competition, Sprint Round, Problem ${sample.number}`;
+      for (const problem of starterProblems) {
         await client.query(
-          `INSERT INTO problems (question, answer, topic, source, created_by, year, level, round, problem_number)
-           SELECT $1, $2, '', $3, NULL, 2022, 'Nationals', 'Sprint', $4
+          `INSERT INTO problems (question, answer, topic, source, created_by, year, level, round, problem_number, answer_format)
+           SELECT $1, $2, $3, $4, NULL, $5, $6, $7, $8, $9
            WHERE NOT EXISTS (
-             SELECT 1 FROM problems WHERE source = $3
+             SELECT 1 FROM problems WHERE source = $4
            )`,
-          [sample.question, sample.answer, source, sample.number]
+          [problem.question, problem.answer, problem.topic, problem.source, problem.year, problem.level, problem.round, problem.number, problem.answerFormat]
         );
+        await client.query(
+          `UPDATE problems SET answer_format = $1
+           WHERE source = $2 AND question = $3 AND answer = $4 AND created_by IS NULL AND answer_format IS NULL`,
+          [problem.answerFormat, problem.source, problem.question, problem.answer]
+        );
+        const { rows: [matchingProblem] } = await client.query(
+          `SELECT id, question, answer, image_url, source, image_alt FROM problems
+           WHERE source = $1 AND question = $2 AND answer = $3 AND image_url IS NULL AND created_by IS NULL`,
+          [problem.source, problem.question, problem.answer]
+        );
+        if (matchingProblem) {
+          await addReviewedSolution(client, matchingProblem, {
+            solution: problem.solution, origin: 'ai_written', rightsReference: 'Project-authored worked solution',
+          });
+        }
       }
       await client.query('COMMIT');
     } catch (error) {

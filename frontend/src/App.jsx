@@ -2,15 +2,15 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import axios from 'axios';
 import { API_URL } from './config';
 import ProblemStatement from './components/ProblemStatement';
+import { ManagedTeachers, ManagedPasswordReset, PublicAppLinks } from './components/ManagedAccounts';
 import StudentTestPage from './components/StudentTestPage';
 import { AuthLayout, PasswordField } from './components/AuthLayout';
 import AccessibleDialog from './components/AccessibleDialog';
 import ConfirmationDialog from './components/ConfirmationDialog';
-import ManagedTeachers from './components/ManagedTeachers';
+import AssignmentConfirmation from './components/AssignmentConfirmation';
+import WorkedSolution from './components/WorkedSolution';
 import DemoBanner from './components/DemoBanner';
 import ProblemCatalogFilters from './components/ProblemCatalogFilters';
-import ProblemDetailPage from './components/ProblemDetailPage';
-import PrototypeInsights from './components/PrototypeInsights';
 import { PracticeHeader, FolioIntro } from './components/PracticeLayout';
 import './index.css';
 
@@ -20,10 +20,59 @@ const DEMO_STUDENT_USERNAME = import.meta.env.VITE_DEMO_STUDENT_USERNAME || 'dem
 const DEMO_TEACHER_PASSWORD = import.meta.env.VITE_DEMO_TEACHER_PASSWORD || 'teacher-preview-26';
 const DEMO_STUDENT_PASSWORD = import.meta.env.VITE_DEMO_STUDENT_PASSWORD || 'student-preview-26';
 const EMPTY_CATALOG_FILTERS = { search: '', year: '', level: '', round: '' };
+const EMPTY_TEST = { name: '', problemIds: [], dueDate: '', timeLimit: 30, testType: 'sprint', contestFormat: false, selectedStudentIds: null };
+const EMPTY_RANDOM_CRITERIA = { count: '8', minElo: '', maxElo: '', year: '', level: '', round: '' };
+const ProblemEditor = React.lazy(() => import('./components/ProblemEditor'));
+const ProblemDetailPage = React.lazy(() => import('./components/ProblemDetailPage'));
+const PrototypeInsights = React.lazy(() => import('./components/PrototypeInsights'));
+const teacherTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const formatRemainingTime = (milliseconds) => {
   const seconds = Math.max(0, Math.ceil(Number(milliseconds || 0) / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 };
+
+function AssignmentDeadline({ test }) {
+  const cutoff = Date.parse(test?.deadline_at);
+  if (!Number.isFinite(cutoff)) return null;
+  const options = { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' };
+  let format;
+  try {
+    format = new Intl.DateTimeFormat(undefined, { ...options, timeZone: test.due_time_zone });
+  } catch {
+    format = new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' });
+  }
+  return <p className="mb-3 text-sm text-gray-600">Due <time dateTime={test.deadline_at}>{format.format(cutoff - 1)}</time></p>;
+}
+
+function CatalogLoadStatus({ status, onRetry }) {
+  return status === 'error' ? (
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+      <span>The problem bank could not load.</span>
+      <button type="button" onClick={onRetry} className="font-semibold underline">Try again</button>
+    </div>
+  ) : <p role="status" className="rounded-lg border border-gray-200 bg-white p-4 text-sm text-gray-600">Loading problem bank…</p>;
+}
+
+class DeferredScreen extends React.Component {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="mx-auto mt-6 max-w-xl rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900" role="alert">
+          <p>This screen could not load. Reload this page to try again.</p>
+          <button type="button" onClick={this.props.onBack} className="mt-2 font-semibold underline">Go back</button>
+        </div>
+      );
+    }
+    return <React.Suspense fallback={<p className="p-6 text-center text-sm text-gray-600" role="status">Loading…</p>}>{this.props.children}</React.Suspense>;
+  }
+}
+
 function getCatalogMetadata(problem, demoMode) {
   const source = typeof problem.source === 'string' ? problem.source : '';
   const sourceText = `${source} ${problem.folder_name || ''}`;
@@ -34,13 +83,16 @@ function getCatalogMetadata(problem, demoMode) {
   const year = problem.year ?? (demoMode && inferredYear == null ? 2018 + (Math.abs(Number(problem.id) || 0) % 8) : inferredYear);
   const level = problem.level || inferredLevel;
   const round = problem.round || inferredRound;
+  const group = /^Original practice, Problem \d+$/.test(source)
+    ? 'Original practice'
+    : [year, level].filter(Boolean).join(' ') || 'Source details needed';
   return {
     year: year == null ? '' : String(year),
     level: level || '',
     round: round || '',
     number: problem.problem_number ?? inferredNumber,
     elo: problem.elo == null ? '—' : String(problem.elo),
-    group: [year, level].filter(Boolean).join(' ') || 'Source details needed',
+    group,
   };
 }
 
@@ -77,8 +129,10 @@ const App = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [authOptions, setAuthOptions] = useState(null);
   
   const [problems, setProblems] = useState([]);
+  const [teacherCatalogStatus, setTeacherCatalogStatus] = useState('idle');
   const [tests, setTests] = useState([]);
   const [attempts, setAttempts] = useState([]);
   const [students, setStudents] = useState([]);
@@ -101,22 +155,30 @@ const App = () => {
   const [problemToDelete, setProblemToDelete] = useState(null);
   const [expandedFolders, setExpandedFolders] = useState(() => new Set()); // folder names (create-test)
   const [adminExpandedFolders, setAdminExpandedFolders] = useState(() => new Set()); // folder IDs expanded in admin (empty = all collapsed)
-  const [newTest, setNewTest] = useState({ name: '', problemIds: [], dueDate: '', timeLimit: 30, testType: 'sprint' });
+  const [newTest, setNewTest] = useState(EMPTY_TEST);
   const [testSelectionMode, setTestSelectionMode] = useState('manual');
-  const [randomCriteria, setRandomCriteria] = useState({ count: '8', minElo: '', maxElo: '', year: '', level: '', round: '' });
+  const [randomCriteria, setRandomCriteria] = useState(EMPTY_RANDOM_CRITERIA);
   const [createTestError, setCreateTestError] = useState('');
+  const [reviewedAssignment, setReviewedAssignment] = useState(null);
+  const [createdAssignment, setCreatedAssignment] = useState(null);
+  const [assigningTest, setAssigningTest] = useState(false);
+  const assigningTestRef = useRef(false);
   const [newStudent, setNewStudent] = useState({ username: '', password: '' });
+  const [studentRegistrationBusy, setStudentRegistrationBusy] = useState(false);
+  const [studentRegistrationNotice, setStudentRegistrationNotice] = useState(null);
   const [testToDelete, setTestToDelete] = useState(null);
   const [deleteTestBusy, setDeleteTestBusy] = useState(false);
   const [deleteTestError, setDeleteTestError] = useState('');
   const [selectedTestAnalytics, setSelectedTestAnalytics] = useState(null);
   const [resumingSessionStudentId, setResumingSessionStudentId] = useState(null);
   const [sessionResumeNotice, setSessionResumeNotice] = useState('');
-  const [analyticsSolutionsLink, setAnalyticsSolutionsLink] = useState('');
-  const [analyticsAnswersReleased, setAnalyticsAnswersReleased] = useState(false);
+  const [solutionUpdateBusy, setSolutionUpdateBusy] = useState(false);
+  const [solutionUpdateError, setSolutionUpdateError] = useState('');
+  const manageHeadingRef = useRef(null);
+  const [scoreExportError, setScoreExportError] = useState('');
   const [selectedProblemIds, setSelectedProblemIds] = useState([]);
   const [catalogFilters, setCatalogFilters] = useState(EMPTY_CATALOG_FILTERS);
-  const [studentClassEloVisible, setStudentClassEloVisible] = useState(true);
+  const [teacherSettings, setTeacherSettings] = useState(null);
   const [teacherSettingsLoading, setTeacherSettingsLoading] = useState(true);
   const [teacherSettingsSaving, setTeacherSettingsSaving] = useState(false);
   const [teacherSettingsError, setTeacherSettingsError] = useState('');
@@ -133,11 +195,12 @@ const App = () => {
   const [accountBusy, setAccountBusy] = useState(false);
   const [accountError, setAccountError] = useState('');
   const [accountNotice, setAccountNotice] = useState('');
+  const accountUpdatedTokenRef = useRef(null);
   const [leaderboardSortBy, setLeaderboardSortBy] = useState('cumulative'); // 'cumulative' | 'elo'
   const [attemptDetails, setAttemptDetails] = useState(null);
   const [submittingTest, setSubmittingTest] = useState(false);
   const [submissionError, setSubmissionError] = useState('');
-  const [submissionNotice, setSubmissionNotice] = useState('');
+  const [submissionNotice, setSubmissionNotice] = useState(null);
   const [testExpirationNotice, setTestExpirationNotice] = useState('');
   const submissionInProgressRef = useRef(false);
 
@@ -150,6 +213,7 @@ const App = () => {
 
   const clearDashboardData = useCallback(() => {
     setProblems([]);
+    setTeacherCatalogStatus('idle');
     setTests([]);
     setAttempts([]);
     setStudents([]);
@@ -160,20 +224,8 @@ const App = () => {
     setAttemptDetails(null);
   }, []);
 
-  const handleLogout = useCallback(async (message) => {
-    const currentToken = localStorage.getItem('token');
-    const currentSession = testSubmitRef.current;
-    if (user?.role === 'student' && currentSession.activeTest && currentToken) {
-      try {
-        await axios.post(`${API_URL}/api/tests/${currentSession.activeTest.id}/pause`, { answers: currentSession.testAnswers }, {
-          headers: { Authorization: `Bearer ${currentToken}` },
-          timeout: 2500
-        });
-      } catch (error) {
-        console.warn('Could not checkpoint the test before sign-out; the most recent autosave remains available.', error);
-      }
-    }
-    localStorage.removeItem('token');
+  const clearSession = useCallback((message) => {
+    accountUpdatedTokenRef.current = null;
     setToken(null);
     setUser(null);
     setLoginForm({ username: '', password: '' });
@@ -181,10 +233,29 @@ const App = () => {
     setAuthBusy(false);
     setAuthError(typeof message === 'string' ? message : '');
     setAccountForm({ username: '', currentPassword: '', newPassword: '', confirmPassword: '' });
-    setAccountError('');
     setAccountNotice('');
+    setAccountError('');
+    setEditingProblem(null);
+    setProblemToDelete(null);
+    setTestToDelete(null);
+    setNewTest(EMPTY_TEST);
+    setRandomCriteria(EMPTY_RANDOM_CRITERIA);
+    setTestSelectionMode('manual');
+    setReviewedAssignment(null);
+    setCreatedAssignment(null);
+    setAssigningTest(false);
+    assigningTestRef.current = false;
+    setCreateTestError('');
+    setSolutionUpdateBusy(false);
+    setSolutionUpdateError('');
+    setScoreExportError('');
+    setStudentRemovalOpen(false);
+    setNewStudent({ username: '', password: '' });
+    setStudentRegistrationNotice(null);
+    setStudentRegistrationBusy(false);
     setSubmissionError('');
-    setStudentClassEloVisible(true);
+    setSubmissionNotice(null);
+    setTeacherSettings(null);
     setTeacherSettingsLoading(true);
     setTeacherSettingsSaving(false);
     setTeacherSettingsError('');
@@ -212,7 +283,51 @@ const App = () => {
         sessionStorage.removeItem(key);
       }
     }
-  }, [clearDashboardData, user?.role]);
+  }, [clearDashboardData]);
+
+  const handleLogout = useCallback(async (message) => {
+    const currentToken = token;
+    const currentSession = testSubmitRef.current;
+    if (currentToken && localStorage.getItem('token') === currentToken) {
+      const config = { headers: { Authorization: `Bearer ${currentToken}` }, timeout: 2500 };
+      if (currentSession.activeTest) {
+        await axios.post(`${API_URL}/api/tests/${currentSession.activeTest.id}/pause`, {
+          answers: currentSession.testAnswers,
+          sessionRevision: currentSession.activeTest.sessionRevision
+        }, config).catch(() => {});
+      }
+      try {
+        await axios.post(`${API_URL}/api/logout`, null, config);
+      } catch (error) {
+        if (error.response?.status !== 401) {
+          message = 'Signed out on this device. The server could not confirm that the session closed.';
+        }
+      }
+      if (localStorage.getItem('token') === currentToken) localStorage.removeItem('token');
+    }
+    clearSession(message);
+  }, [clearSession, token]);
+
+  useEffect(() => {
+    const syncSignOut = event => {
+      if (event.storageArea !== localStorage || (event.key !== 'token' && event.key !== null)) return;
+      if (token && event.newValue !== token) clearSession('Your session changed in another tab. Sign in again to continue.');
+    };
+    window.addEventListener('storage', syncSignOut);
+    return () => window.removeEventListener('storage', syncSignOut);
+  }, [clearSession, token]);
+
+  useEffect(() => {
+    if (view === 'manage-test') manageHeadingRef.current?.focus();
+  }, [view]);
+
+  useEffect(() => {
+    let cancelled = false;
+    axios.get(`${API_URL}/api/auth/options`).then(({ data }) => {
+      if (!cancelled) setAuthOptions(data);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   // Create axios instance with useMemo with useMemo to prevent recreation on every render
   const api = useMemo(() => {
@@ -241,52 +356,56 @@ const App = () => {
   const closeProblemView = () => window.history.back();
 
   const loadTeacherSettings = useCallback(async () => {
-    if (user?.role !== 'teacher') return;
+    if (user?.role !== 'teacher' || user.must_change_password) return;
     const requestToken = token;
     setTeacherSettingsLoading(true);
     setTeacherSettingsError('');
     try {
       const { data } = await api.get('/api/teacher/settings');
       if (localStorage.getItem('token') !== requestToken) return;
-      setStudentClassEloVisible(data.studentClassEloVisible === true);
+      setTeacherSettings(data);
     } catch (error) {
       if (localStorage.getItem('token') !== requestToken) return;
       if (error.response?.status === 401) {
         handleLogout();
         return;
       }
-      setTeacherSettingsError('Could not load the class ELO setting. Retry before changing it.');
+      setTeacherSettingsError('Could not load the Elo visibility settings.');
     } finally {
       if (localStorage.getItem('token') === requestToken) setTeacherSettingsLoading(false);
     }
-  }, [api, handleLogout, token, user?.role]);
+  }, [api, handleLogout, token, user?.must_change_password, user?.role]);
 
   useEffect(() => {
     if (user?.role === 'teacher') loadTeacherSettings();
   }, [loadTeacherSettings, user?.role]);
 
-  const updateStudentClassEloVisibility = async (visible) => {
+  const updateTeacherSettings = async (changes) => {
+    if (teacherSettingsSaving) return;
     const requestToken = token;
+    const previousSettings = teacherSettings;
+    setTeacherSettings({ ...teacherSettings, ...changes });
     setTeacherSettingsSaving(true);
     setTeacherSettingsError('');
     try {
-      const { data } = await api.put('/api/teacher/settings', { studentClassEloVisible: visible });
+      const { data } = await api.put('/api/teacher/settings', changes);
       if (localStorage.getItem('token') !== requestToken) return;
-      setStudentClassEloVisible(data.studentClassEloVisible === true);
+      setTeacherSettings(data);
     } catch (error) {
       if (localStorage.getItem('token') !== requestToken) return;
       if (error.response?.status === 401) {
         handleLogout();
         return;
       }
-      setTeacherSettingsError('Could not save this setting. Your previous server setting is still in effect.');
+      setTeacherSettings(previousSettings);
+      setTeacherSettingsError('Could not confirm the change. Reload the saved settings to check.');
     } finally {
       if (localStorage.getItem('token') === requestToken) setTeacherSettingsSaving(false);
     }
   };
 
   const loadClassElo = useCallback(async () => {
-    if (user?.role !== 'student') return;
+    if (user?.role !== 'student' || user.must_change_password) return;
     const requestToken = token;
     setClassElo(null);
     setClassEloStatus('loading');
@@ -315,7 +434,7 @@ const App = () => {
         setClassEloError('Could not load the anonymous class average.');
       }
     }
-  }, [api, handleLogout, token, user?.role]);
+  }, [api, handleLogout, token, user?.must_change_password, user?.role]);
 
   useEffect(() => {
     if (user?.role === 'student') loadClassElo();
@@ -374,13 +493,11 @@ const App = () => {
         setTests(testsRes.data);
         setAttempts(attemptsRes.data);
       } else if (userData.role === 'teacher') {
-        const [problemsRes, testsRes, studentsRes] = await Promise.all([
-          api.get('/api/problems'),
+        const [testsRes, studentsRes] = await Promise.all([
           api.get('/api/tests'),
           api.get('/api/students')
         ]);
         if (localStorage.getItem('token') !== requestToken) return;
-        setProblems(problemsRes.data);
         setTests(testsRes.data);
         setStudents(studentsRes.data);
       } else if (userData.role === 'admin') {
@@ -399,7 +516,26 @@ const App = () => {
     }
   }, [api, handleLogout, token]);
 
-  const handleExpiredTest = useCallback((testId) => {
+  const needsTeacherCatalog = user?.role === 'teacher' && !user.must_change_password && (view === 'create-test' || view === 'teacher-admin');
+  useEffect(() => {
+    if (!token || !needsTeacherCatalog || teacherCatalogStatus !== 'idle') return;
+    const controller = new AbortController();
+    api.get('/api/problems', { signal: controller.signal }).then(({ data }) => {
+      if (controller.signal.aborted || localStorage.getItem('token') !== token) return;
+      setProblems(data);
+      setTeacherCatalogStatus('ready');
+    }).catch(error => {
+      if (controller.signal.aborted || localStorage.getItem('token') !== token) return;
+      if (error.response?.status === 401) {
+        handleLogout();
+        return;
+      }
+      setTeacherCatalogStatus('error');
+    });
+    return () => controller.abort();
+  }, [api, handleLogout, needsTeacherCatalog, teacherCatalogStatus, token]);
+
+  const returnFromTest = useCallback((testId, notice) => {
     sessionStorage.removeItem('testInProgress');
     sessionStorage.removeItem('testAnswers_' + testId);
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
@@ -412,10 +548,23 @@ const App = () => {
     setTimeRemaining(null);
     setTestDeadlineAt(null);
     setSubmissionError('');
-    setTestExpirationNotice('The time limit for this test has passed, so it was closed without recording an attempt. Ask your teacher to assign a new test if you need another try.');
+    setTestExpirationNotice(notice);
     setView('student-dashboard');
     loadUserData({ preserveView: true }).catch(() => {});
   }, [loadUserData]);
+
+  const handleExpiredTest = useCallback((testId, assignmentClosed) => {
+    returnFromTest(testId, assignmentClosed
+      ? 'The assignment deadline has passed. Ask your teacher to assign a new test if you need another try.'
+      : 'The time limit for this test has passed, so it was closed without recording an attempt. Ask your teacher to assign a new test if you need another try.');
+  }, [returnFromTest]);
+
+  const handleReplacedTest = useCallback((test) => {
+    if (testSubmitRef.current.activeTest !== test) return;
+    returnFromTest(test.id, DEMO_MODE
+      ? 'This test was reopened. Choose Resume Test to continue with the saved answers.'
+      : 'This test was reopened. Continue in the other tab, or ask your teacher to approve resuming.');
+  }, [returnFromTest]);
 
   const handleSubmitTest = useCallback(async () => {
     if (!activeTest || submissionInProgressRef.current) return;
@@ -427,7 +576,10 @@ const App = () => {
       payload[p.id] = (testAnswers[p.id] ?? '').trim();
     }
     try {
-      const { data } = await api.post(`/api/tests/${activeTest.id}/submit`, { answers: payload });
+      const { data } = await api.post(`/api/tests/${activeTest.id}/submit`, {
+        answers: payload,
+        sessionRevision: activeTest.sessionRevision
+      });
       const testId = activeTest.id;
       if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
       sessionStorage.removeItem('testInProgress');
@@ -442,14 +594,18 @@ const App = () => {
       setTestDeadlineAt(null);
       setView('student-dashboard');
       loadUserData().catch(() => {});
-      setSubmissionNotice(`Test submitted. Score: ${data.attempt.score}/${data.attempt.total}. ELO change: ${data.eloChange >= 0 ? '+' : ''}${data.eloChange}.`);
+      setSubmissionNotice({ score: data.attempt.score, total: data.attempt.total, eloChange: data.eloChange });
     } catch (error) {
       if (error.response?.status === 401) {
         handleLogout('Your session expired before the test was submitted. Sign in again; this attempt was not recorded.');
         return;
       }
       if (error.response?.status === 410) {
-        handleExpiredTest(activeTest.id);
+        handleExpiredTest(activeTest.id, error.response.data?.code === 'ASSIGNMENT_CLOSED');
+        return;
+      }
+      if (error.response?.data?.code === 'SESSION_REPLACED') {
+        handleReplacedTest(activeTest);
         return;
       }
       setSubmissionError(error.response?.data?.error || 'Could not submit your answers. Check your connection and try again.');
@@ -457,24 +613,20 @@ const App = () => {
       submissionInProgressRef.current = false;
       setSubmittingTest(false);
     }
-  }, [activeTest, testAnswers, testProblems, api, loadUserData, handleLogout, handleExpiredTest]);
+  }, [activeTest, testAnswers, testProblems, api, loadUserData, handleLogout, handleExpiredTest, handleReplacedTest]);
 
   // The server provides remaining time; performance.now keeps the countdown immune to wall-clock changes.
   useEffect(() => {
-    if (!activeTest || timeRemaining === null || testDeadlineAt === null) return;
-    if (timeRemaining <= 0) {
-      handleSubmitTest();
-      return;
-    }
-    const computeRemaining = () => Math.max(0, Math.ceil((testDeadlineAt - performance.now()) / 1000));
-    const next = computeRemaining();
-    if (next <= 0) {
-      handleSubmitTest();
-      return;
-    }
-    const timer = setTimeout(() => setTimeRemaining(computeRemaining()), 1000);
-    return () => clearTimeout(timer);
-  }, [timeRemaining, activeTest, testDeadlineAt, handleSubmitTest]);
+    if (!activeTest || testDeadlineAt === null) return;
+    const timer = window.setInterval(() => {
+      setTimeRemaining(Math.max(0, Math.ceil((testDeadlineAt - performance.now()) / 1000)));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [activeTest, testDeadlineAt]);
+
+  useEffect(() => {
+    if (timeRemaining === 0) void handleSubmitTest();
+  }, [timeRemaining, handleSubmitTest]);
 
   // Save changed answers to the server in order so an older request cannot
   // overwrite a newer answer for the same problem.
@@ -495,8 +647,11 @@ const App = () => {
       const testId = activeTest.id;
       saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(async () => {
         if (cancelled || savedAnswersTestIdRef.current !== testId) return;
-        await api.put(`/api/tests/${testId}/progress`, { answers: answerPatch });
-        if (savedAnswersTestIdRef.current !== testId) return;
+        await api.put(`/api/tests/${testId}/progress`, {
+          answers: answerPatch,
+          sessionRevision: activeTest.sessionRevision
+        });
+        if (testSubmitRef.current.activeTest !== activeTest) return;
         savedAnswersRef.current = { ...savedAnswersRef.current, ...answerPatch };
         const latest = testSubmitRef.current.activeTest?.id === testId
           ? testSubmitRef.current.testAnswers
@@ -509,14 +664,18 @@ const App = () => {
         // catches a quick edit back to an older value while that save was pending.
         setSaveRetrySignal(value => value + 1);
       }).catch(error => {
-        if (!cancelled && savedAnswersTestIdRef.current === testId) {
+        if (error.response?.data?.code === 'SESSION_REPLACED') {
+          handleReplacedTest(activeTest);
+          return;
+        }
+        if (!cancelled && testSubmitRef.current.activeTest === activeTest) {
           console.error('Could not save test answers:', error);
           setAnswerSaveState('error');
         }
       });
     }, 350);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [activeTest, api, saveRetrySignal, testAnswers, testProblems, view]);
+  }, [activeTest, api, handleReplacedTest, saveRetrySignal, testAnswers, testProblems, view]);
 
   useEffect(() => {
     if (answerSaveState !== 'error' || view !== 'taking-test') return undefined;
@@ -529,18 +688,31 @@ const App = () => {
   useEffect(() => {
     if (view !== 'taking-test' || !activeTest) return undefined;
     const heartbeat = window.setInterval(() => {
-      api.put(`/api/tests/${activeTest.id}/progress`, { answers: {} }).then(({ data }) => {
+      api.put(`/api/tests/${activeTest.id}/progress`, {
+        answers: {},
+        sessionRevision: activeTest.sessionRevision
+      }).then(({ data }) => {
+        if (testSubmitRef.current.activeTest !== activeTest) return;
         const remainingMs = Math.max(0, Number(data.remainingMs) || 0);
-        setTestDeadlineAt(performance.now() + remainingMs);
-        setTimeRemaining(Math.ceil(remainingMs / 1000));
+        const serverDeadline = performance.now() + remainingMs;
+        setTestDeadlineAt(current => Math.min(current ?? serverDeadline, serverDeadline));
       }).catch(error => {
-        if (error.response?.status !== 409 && error.response?.status !== 410) {
+        if (testSubmitRef.current.activeTest !== activeTest) return;
+        const { code, error: message } = error.response?.data || {};
+        if (code === 'SESSION_REPLACED') {
+          handleReplacedTest(activeTest);
+        } else if (code === 'RESUME_REQUIRED' || code === 'TEACHER_APPROVAL_REQUIRED') {
+          returnFromTest(activeTest.id, message);
+        } else if (error.response?.status === 410) {
+          setTestDeadlineAt(performance.now());
+          setTimeRemaining(0);
+        } else if (error.response?.status !== 409) {
           setAnswerSaveState('error');
         }
       });
     }, 10000);
     return () => window.clearInterval(heartbeat);
-  }, [activeTest, api, view]);
+  }, [activeTest, api, handleReplacedTest, returnFromTest, view]);
 
   // Keep the latest answers ready for page-exit and sign-out checkpointing.
   useEffect(() => {
@@ -559,7 +731,7 @@ const App = () => {
       fetch(`${API_URL}/api/tests/${test.id}/pause`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentToken}` },
-        body: JSON.stringify({ answers }),
+        body: JSON.stringify({ answers, sessionRevision: test.sessionRevision }),
         keepalive: true
       }).catch(() => {});
     };
@@ -572,7 +744,7 @@ const App = () => {
   // Load user data when token changes
   useEffect(() => {
     if (token) {
-      loadUserData();
+      loadUserData({ preserveView: token === accountUpdatedTokenRef.current });
     }
   }, [token, loadUserData]);
 
@@ -623,6 +795,7 @@ const App = () => {
   const startTest = async (test) => {
     if (startingTestId !== null) return;
     setStartTestError('');
+    setTestExpirationNotice('');
     const hasAttempt = attempts.find(a => a.test_id === test.id);
     if (hasAttempt) {
       alert('You have already completed this test');
@@ -635,43 +808,44 @@ const App = () => {
     try {
       const { data: session } = await api.post(`/api/tests/${test.id}/start`);
       startedSession = session;
+      const countdownEndsAt = performance.now() + Math.max(0, Number(session.remainingMs) || 0);
       if (!requestToken || localStorage.getItem('token') !== requestToken) return;
-      const { data: testProbs } = await api.get(`/api/tests/${test.id}/problems`);
+      const testProbs = session.problems ?? (await api.get(`/api/tests/${test.id}/problems`)).data;
       if (!requestToken || localStorage.getItem('token') !== requestToken) return;
-      const folderIds = [...new Set(testProbs.map(p => getCatalogMetadata(p, DEMO_MODE).group))];
-      const allSameFolder = folderIds.length <= 1;
-      const ordered = allSameFolder ? testProbs : [...testProbs].sort(() => Math.random() - 0.5);
       sessionStorage.removeItem('testInProgress');
       sessionStorage.removeItem('testAnswers_' + test.id);
       
-      setActiveTest(test);
-      setTestProblems(ordered);
+      const currentTest = { ...test, sessionRevision: session.sessionRevision };
+      setActiveTest(currentTest);
+      setTestProblems(testProbs);
       const savedAnswers = session.answers && typeof session.answers === 'object' ? session.answers : {};
       savedAnswersRef.current = savedAnswers;
       savedAnswersTestIdRef.current = test.id;
-      testSubmitRef.current = { activeTest: test, testAnswers: savedAnswers, testProblems: ordered };
+      testSubmitRef.current = { activeTest: currentTest, testAnswers: savedAnswers, testProblems: testProbs };
       setAnswerSaveState('saved');
-      const remainingMs = Math.max(0, Number(session.remainingMs) || 0);
-      setTestDeadlineAt(performance.now() + remainingMs);
-      setTimeRemaining(Math.ceil(remainingMs / 1000));
+      setTestDeadlineAt(countdownEndsAt);
+      setTimeRemaining(Math.max(0, Math.ceil((countdownEndsAt - performance.now()) / 1000)));
       setTestAnswers(savedAnswers);
       setView('taking-test');
       try {
-        document.documentElement.requestFullscreen?.();
+        document.documentElement.requestFullscreen?.().catch(() => {});
       } catch {
         // Fullscreen optional; user may deny
       }
     } catch (error) {
       if (localStorage.getItem('token') !== requestToken) return;
       if (startedSession && requestToken) {
-        await api.post(`/api/tests/${test.id}/pause`, { answers: startedSession.answers || {} }).catch(() => {});
+        await api.post(`/api/tests/${test.id}/pause`, {
+          answers: startedSession.answers || {},
+          sessionRevision: startedSession.sessionRevision
+        }).catch(() => {});
       }
       if (error.response?.status === 401) {
         handleLogout('Your session expired. Sign in again to continue.');
         return;
       }
       if (error.response?.status === 410) {
-        handleExpiredTest(test.id);
+        handleExpiredTest(test.id, error.response.data?.code === 'ASSIGNMENT_CLOSED');
         return;
       }
       if (error.response?.status === 409) {
@@ -694,48 +868,77 @@ const App = () => {
     setTestAnswers(answers);
   };
 
-  const createTest = async () => {
-    if (!newTest.name.trim() || !newTest.dueDate) {
-      setCreateTestError('Add a test name and due date to continue.');
-      return;
+  const reviewAssignment = (randomCandidates) => {
+    const randomSelection = testSelectionMode === 'random';
+    const randomSelectionKey = randomSelection ? JSON.stringify([newTest.testType, randomCriteria]) : null;
+    let problemIds = [...newTest.problemIds];
+    if (randomSelection) {
+      const candidateIds = randomCandidates.map(problem => problem.id);
+      const previousIds = reviewedAssignment?.payload.problemIds;
+      if (reviewedAssignment?.randomSelectionKey === randomSelectionKey && previousIds.every(id => candidateIds.includes(id))) {
+        problemIds = previousIds;
+      } else {
+        const count = Number(randomCriteria.count);
+        for (let index = 0; index < count; index += 1) {
+          const next = index + Math.floor(Math.random() * (candidateIds.length - index));
+          [candidateIds[index], candidateIds[next]] = [candidateIds[next], candidateIds[index]];
+        }
+        problemIds = candidateIds.slice(0, count);
+      }
     }
-    if (testSelectionMode === 'manual' && newTest.problemIds.length === 0) {
-      setCreateTestError(`Select at least one problem to create a ${newTest.testType === 'target' ? 'Target' : 'Sprint'} test.`);
-      return;
-    }
-    if (testSelectionMode === 'manual' && newTest.testType === 'target' && newTest.problemIds.length !== 8) {
-      setCreateTestError('Target tests need exactly 8 problems.');
-      return;
-    }
-    if (testSelectionMode === 'random' && (!/^\d+$/.test(randomCriteria.count) || Number(randomCriteria.count) < 1 || Number(randomCriteria.count) > 200 || (newTest.testType === 'target' && Number(randomCriteria.count) !== 8))) {
-      setCreateTestError(newTest.testType === 'target' ? 'Random Target tests need exactly 8 problems.' : 'Choose between 1 and 200 random problems.');
-      return;
-    }
-    const eloCriteriaValid = [randomCriteria.minElo, randomCriteria.maxElo].every(value => value === '' || (/^\d+$/.test(value) && Number(value) >= 0 && Number(value) <= 3000))
-      && (randomCriteria.minElo === '' || randomCriteria.maxElo === '' || Number(randomCriteria.minElo) <= Number(randomCriteria.maxElo));
-    if (testSelectionMode === 'random' && !eloCriteriaValid) {
-      setCreateTestError('Enter whole-number Elo limits from 0 to 3000, with the minimum no higher than the maximum.');
-      return;
-    }
+    const eligibleStudents = newTest.selectedStudentIds === null
+      ? students
+      : students.filter(student => newTest.selectedStudentIds.includes(student.id));
+    setReviewedAssignment({
+      randomSelectionKey,
+      studentCount: eligibleStudents.length,
+      payload: {
+        name: newTest.name.trim(),
+        problemIds,
+        dueDate: newTest.dueDate,
+        dueTimeZone: teacherTimeZone,
+        timeLimit: newTest.timeLimit,
+        testType: newTest.testType,
+        contestFormat: newTest.contestFormat,
+        ...(randomSelection && { freezeProblemElos: true }),
+        ...(!DEMO_MODE && { studentIds: eligibleStudents.map(student => student.id) }),
+      },
+    });
+    setCreateTestError('');
+    setView('review-assignment');
+  };
 
+  const createTest = async () => {
+    if (!reviewedAssignment || assigningTestRef.current) return;
+    assigningTestRef.current = true;
+    setAssigningTest(true);
     setCreateTestError('');
     try {
-      await api.post('/api/tests', {
-        name: newTest.name,
-        ...(testSelectionMode === 'random'
-          ? { randomCriteria: { ...randomCriteria, count: Number(randomCriteria.count) } }
-          : { problemIds: newTest.problemIds }),
-        dueDate: newTest.dueDate,
-        timeLimit: newTest.timeLimit,
-        testType: newTest.testType
+      const { data } = await api.post('/api/tests', reviewedAssignment.payload);
+      if (localStorage.getItem('token') !== token) return;
+      const assignments = data.tests ?? [data];
+      setCreatedAssignment({
+        name: assignments[0].name,
+        studentCount: assignments[0].assigned_student_count,
+        problemIds: assignments.flatMap(test => test.problem_ids),
+        target: assignments.length > 1,
+        deadline: assignments[0],
       });
-      setNewTest({ name: '', problemIds: [], dueDate: '', timeLimit: 30, testType: 'sprint' });
+      setTests(current => [...assignments, ...current]);
+      setNewTest(EMPTY_TEST);
       setTestSelectionMode('manual');
-      setRandomCriteria({ count: '8', minElo: '', maxElo: '', year: '', level: '', round: '' });
-      loadUserData();
-      setView('teacher-dashboard');
+      setRandomCriteria(EMPTY_RANDOM_CRITERIA);
+      setReviewedAssignment(null);
+      setExpandedFolders(new Set());
+      setView('assignment-confirmed');
     } catch (error) {
-      setCreateTestError(error.response?.data?.error || 'Could not create the test. Please try again.');
+      if (localStorage.getItem('token') !== token) return;
+      setCreateTestError(error.response?.data?.error || 'We could not confirm the assignment. Check your dashboard before trying again.');
+    } finally {
+      if (localStorage.getItem('token') === token) {
+        assigningTestRef.current = false;
+        setAssigningTest(false);
+      }
     }
   };
 
@@ -761,14 +964,13 @@ const App = () => {
       if (accountForm.newPassword) payload.newPassword = accountForm.newPassword;
       const { data } = await api.put('/api/me', payload);
       if (localStorage.getItem('token') !== token) return;
+      accountUpdatedTokenRef.current = user.must_change_password ? null : data.token;
       localStorage.setItem('token', data.token);
       setToken(data.token);
       setUser(data.user);
       setAccountForm({ username: '', currentPassword: '', newPassword: '', confirmPassword: '' });
-      if (user.must_change_password) setView('loading');
-      else setAccountNotice('Account settings saved. Other signed-in sessions have been closed.');
+      if (!user.must_change_password) setAccountNotice('Account settings saved. Other signed-in sessions have been closed.');
     } catch (error) {
-      if (localStorage.getItem('token') !== token) return;
       if (error.response?.status === 401 && error.response?.data?.error !== 'Current password is incorrect.') {
         handleLogout('Your session expired. Sign in again to continue.');
         return;
@@ -794,54 +996,6 @@ const App = () => {
       setStudentRemovalError(error.response?.data?.error || 'Could not remove this student. Please try again.');
     } finally {
       setStudentRemovalBusy(false);
-    }
-  };
-
-  const saveProblem = async () => {
-    const question = (editingProblem.question || '').trim();
-    const rawAnswer = editingProblem.answer;
-    const answerStr = rawAnswer === '' || rawAnswer === undefined || rawAnswer === null
-      ? ''
-      : String(rawAnswer).trim();
-
-    if (!question) {
-      alert('Please enter a question.');
-      return;
-    }
-    if (!answerStr) {
-      alert('Please enter an answer (e.g. 42, 3/4, √2, or "Saturday", "(-1,-3)" for strings/ordered pairs).');
-      return;
-    }
-
-    const payload = {
-      question,
-      answer: answerStr,
-      image_url: editingProblem.image_url || null,
-      source: (editingProblem.source ?? '').trim() || null,
-      folder_id: editingProblem.folder_id ?? null,
-      year: editingProblem.year || null,
-      level: (editingProblem.level ?? '').trim() || null,
-      round: (editingProblem.round ?? '').trim() || null,
-      problem_number: editingProblem.problem_number || null,
-    };
-
-    try {
-      if (editingProblem.id) {
-        await api.put(`/api/problems/${editingProblem.id}`, payload);
-      } else {
-        await api.post('/api/problems', payload);
-      }
-      setEditingProblem(null);
-      loadUserData({ preserveView: true });
-    } catch (error) {
-      const status = error.response?.status;
-      const data = error.response?.data;
-      let message = typeof data?.error === 'string' ? data.error : error.message || 'Error saving problem';
-      if (status === 403) message = 'Admin access required. Only admins can add or edit problems.';
-      if (status === 401) message = 'Session expired. Please log in again.';
-      if (status && status >= 500 && !message) message = `Server error (${status}). Please try again later.`;
-      if (error.code === 'ERR_NETWORK' || !error.response) message = 'Could not reach server. Check your connection and that the backend is running.';
-      alert(message);
     }
   };
 
@@ -889,41 +1043,86 @@ const App = () => {
   };
 
   const loadTestAnalytics = async (testId) => {
+    setScoreExportError('');
     try {
-      const [attemptsResponse, sessionsResponse] = await Promise.all([
+      const [attemptsResponse, sessionsResponse, testsResponse] = await Promise.all([
         api.get(`/api/tests/${testId}/attempts`),
-        api.get(`/api/tests/${testId}/sessions`)
+        api.get(`/api/tests/${testId}/sessions`),
+        api.get('/api/tests'),
       ]);
+      if (localStorage.getItem('token') !== token) return false;
+      setTests(testsResponse.data);
       setSelectedTestAnalytics({ testId, attempts: attemptsResponse.data, sessions: sessionsResponse.data });
       setSessionResumeNotice('');
-      const t = tests.find(x => x.id === testId);
-      if (t) {
-        setAnalyticsSolutionsLink(t.solutions_link ?? '');
-        setAnalyticsAnswersReleased(t.answers_released ?? false);
-      }
+      return true;
     } catch (error) {
-      alert(error.response?.data?.error || 'Could not load analytics. Please try again.');
+      if (localStorage.getItem('token') === token) {
+        alert(error.response?.data?.error || 'Could not load this test. Please try again.');
+      }
+      return false;
     }
   };
 
-  const registerStudent = async () => {
+  const updateStudentReview = async (test, field) => {
+    setSolutionUpdateBusy(true);
+    setSolutionUpdateError('');
+    try {
+      const { data } = await api.put(`/api/tests/${test.id}`, { [field]: !test[field] });
+      if (localStorage.getItem('token') !== token) return;
+      setTests(current => current.map(item => item.id === test.id ? { ...item, ...data } : item));
+    } catch (error) {
+      if (localStorage.getItem('token') !== token) return;
+      setSolutionUpdateError(error.response?.data?.error || 'Could not update what students can see. Please try again.');
+    } finally {
+      if (localStorage.getItem('token') === token) setSolutionUpdateBusy(false);
+    }
+  };
+
+  const downloadPracticeFile = async (path, filename, failureMessage) => {
+    setScoreExportError('');
+    try {
+      const { data } = await api.get(path, { responseType: 'blob' });
+      if (localStorage.getItem('token') !== token) return;
+      const url = URL.createObjectURL(data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      if (localStorage.getItem('token') === token) setScoreExportError(failureMessage);
+    }
+  };
+
+  const registerStudent = async (event) => {
+    event.preventDefault();
+    if (studentRegistrationBusy) return;
     const username = newStudent.username.trim();
     const password = newStudent.password;
     if (!username || !password) {
-      alert('Enter username and password');
+      setStudentRegistrationNotice({ error: true, message: 'Enter a username and password.' });
       return;
     }
     if (Array.from(password).length < 12 || new TextEncoder().encode(password).length > 72) {
-      alert('Student passwords must be at least 12 characters and no more than 72 UTF-8 bytes.');
+      setStudentRegistrationNotice({ error: true, message: 'Use at least 12 characters and at most 72 UTF-8 bytes for the password.' });
       return;
     }
+    setStudentRegistrationBusy(true);
+    setStudentRegistrationNotice(null);
     try {
-      await api.post('/api/students', { username, password });
+      const { data } = await api.post('/api/students', { username, password });
+      if (localStorage.getItem('token') !== token) return;
       setNewStudent({ username: '', password: '' });
-      const { data } = await api.get('/api/students');
-      setStudents(data);
+      setStudents(current => [...current, { ...data, cumulative_score: 0 }]);
+      setStudentRegistrationNotice({ error: false, message: `${data.username} was added to your roster.` });
     } catch (error) {
-      alert(error.response?.data?.error || 'Failed to register student');
+      if (localStorage.getItem('token') === token) {
+        setStudentRegistrationNotice({ error: true, message: error.response?.data?.error || 'Could not add this student.' });
+      }
+    } finally {
+      if (localStorage.getItem('token') === token) setStudentRegistrationBusy(false);
     }
   };
 
@@ -949,30 +1148,26 @@ if (view === 'login') {
   return (
     <>
       <DemoBanner />
-      <AuthLayout demoMode={DEMO_MODE}>
-        <div className="auth-card">
-          <p className="auth-kicker">Welcome back</p>
-          <h1>Sign in to your team</h1>
-          <p className="auth-subtitle">{DEMO_MODE ? 'Continue to the shared practice prototype.' : 'Continue to your MATHCOUNTS practice space.'}</p>
-          {DEMO_MODE && <div className="mb-4 rounded-lg border border-sky-200 bg-sky-50 px-3 py-3 text-sm leading-5 text-sky-950" role="note">
-            <p>Use a fictional shared demo account. Signup is disabled; this preview is separate from production.</p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <button type="button" onClick={() => setLoginForm({ username: DEMO_TEACHER_USERNAME, password: DEMO_TEACHER_PASSWORD })} className="min-h-10 rounded-lg border border-sky-300 bg-white px-3 font-semibold text-sky-900 hover:bg-sky-100">Fill teacher login</button>
-              <button type="button" onClick={() => setLoginForm({ username: DEMO_STUDENT_USERNAME, password: DEMO_STUDENT_PASSWORD })} className="min-h-10 rounded-lg border border-sky-300 bg-white px-3 font-semibold text-sky-900 hover:bg-sky-100">Fill student login</button>
-            </div>
-            <p className="mt-2 text-xs">Teacher password: <code className="rounded bg-white px-1">{DEMO_TEACHER_PASSWORD}</code> · Student password: <code className="rounded bg-white px-1">{DEMO_STUDENT_PASSWORD}</code></p>
-          </div>}
-          {authError && <div className="auth-alert" role="alert">{authError}</div>}
-          <form onSubmit={handleLogin} className="auth-form">
-            <div className="auth-field">
-              <label htmlFor="login-username">Username</label>
-              <input id="login-username" name="username" type="text" autoComplete="username" value={loginForm.username} onChange={e => setLoginForm({ ...loginForm, username: e.target.value })} required />
-            </div>
-            <PasswordField id="login-password" value={loginForm.password} onChange={e => setLoginForm({ ...loginForm, password: e.target.value })} autoComplete="current-password" visible={showPassword} onToggle={() => setShowPassword(value => !value)} />
-            <button type="submit" className="auth-primary-button" disabled={authBusy}>{authBusy ? 'Signing in…' : 'Sign in'}</button>
-          </form>
-          {!DEMO_MODE && <p className="auth-switch">Need an account or help signing in? Students can ask their teacher. Teachers can ask the platform administrator.</p>}
-        </div>
+      <AuthLayout>
+        {DEMO_MODE && <div className="mb-4 rounded-lg border border-sky-200 bg-sky-50 px-3 py-3 text-sm leading-5 text-sky-950" role="note">
+          <p>Use a fictional shared demo account. Signup is disabled; this preview is separate from production.</p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" onClick={() => setLoginForm({ username: DEMO_TEACHER_USERNAME, password: DEMO_TEACHER_PASSWORD })} className="min-h-10 rounded-lg border border-sky-300 bg-white px-3 font-semibold text-sky-900 hover:bg-sky-100">Fill teacher login</button>
+            <button type="button" onClick={() => setLoginForm({ username: DEMO_STUDENT_USERNAME, password: DEMO_STUDENT_PASSWORD })} className="min-h-10 rounded-lg border border-sky-300 bg-white px-3 font-semibold text-sky-900 hover:bg-sky-100">Fill student login</button>
+          </div>
+          <p className="mt-2 text-xs">Teacher password: <code className="rounded bg-white px-1">{DEMO_TEACHER_PASSWORD}</code> · Student password: <code className="rounded bg-white px-1">{DEMO_STUDENT_PASSWORD}</code></p>
+        </div>}
+        {authError && <div className="auth-alert" role="alert">{authError}</div>}
+        <form onSubmit={handleLogin} className="auth-form">
+          <div className="auth-field">
+            <label htmlFor="login-username">Username</label>
+            <input id="login-username" name="username" type="text" autoComplete="username" value={loginForm.username} onChange={e => setLoginForm({ ...loginForm, username: e.target.value })} required />
+          </div>
+          <PasswordField id="login-password" value={loginForm.password} onChange={e => setLoginForm({ ...loginForm, password: e.target.value })} autoComplete="current-password" visible={showPassword} onToggle={() => setShowPassword(value => !value)} />
+          <button type="submit" className="auth-primary-button" disabled={authBusy}>{authBusy ? 'Signing in…' : 'Sign in'}</button>
+        </form>
+        {!DEMO_MODE && <p className="auth-switch">Need help signing in? Ask your teacher or platform administrator.</p>}
+        <PublicAppLinks options={authOptions} />
       </AuthLayout>
     </>
   );
@@ -980,8 +1175,6 @@ if (view === 'login') {
 
 if (view === 'taking-test' && activeTest) {
   return (
-    <>
-      <DemoBanner />
       <StudentTestPage
         activeTest={activeTest}
         demoMode={DEMO_MODE}
@@ -991,17 +1184,19 @@ if (view === 'taking-test' && activeTest) {
         setTestAnswers={updateTestAnswers}
         token={token}
         answerSaveState={answerSaveState}
-        onLogout={() => handleLogout('Your saved test is paused. Ask your teacher to approve resuming it before continuing.')}
+        onLogout={() => handleLogout(DEMO_MODE
+          ? 'Sign back in and choose Resume Test to continue.'
+          : 'Your saved test is paused. Ask your teacher to approve resuming it before continuing.')}
         onSubmit={handleSubmitTest}
         submitting={submittingTest}
         submissionError={submissionError}
         onOpenReview={() => setSubmissionError('')}
       />
-    </>
   );
 }
 
 if (view === 'student-dashboard' && user) {
+  const showPersonalElo = Number.isFinite(user.elo);
   const availableTests = tests.filter(
     (t) => !attempts.find((a) => a.test_id === t.id)
   );
@@ -1009,36 +1204,39 @@ if (view === 'student-dashboard' && user) {
   return (
     <>
       <DemoBanner />
-      <main className="min-h-screen bg-[#f1f6fd] flex justify-center">
-        <div className="w-full max-w-6xl p-6">
-
-        <PracticeHeader audience="Student workspace" demoMode={DEMO_MODE} onLogout={handleLogout} onSettings={openAccountSettings} />
-        <FolioIntro title={`Ready when you are, ${user.username}.`} description="Find your next practice below. Take it one problem at a time." count={availableTests.length} countLabel="tests to explore" />
+      <PracticeHeader audience="Student workspace" demoMode={DEMO_MODE} onLogout={handleLogout} onSettings={openAccountSettings} />
+      <main className="student-dashboard mx-auto grid w-full max-w-6xl gap-6 px-4 py-6 sm:gap-8 sm:px-6 sm:py-8">
+        <FolioIntro title={`Ready when you are, ${user.username}.`} description="Find your next practice below. Take it one problem at a time." count={availableTests.filter(test => !test.assignment_closed).length} countLabel="tests to explore" />
 
         {dashboardLoadError && (
-          <div role="alert" className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
             <span>{dashboardLoadError}</span>
             <button type="button" onClick={() => loadUserData({ preserveView: true })} className="font-semibold underline">Retry loading</button>
           </div>
         )}
 
         {submissionNotice && (
-          <div role="status" className="mb-6 rounded-xl border border-green-200 bg-green-50 p-4 text-sm font-medium text-green-900">{submissionNotice}</div>
+          <div role="status" className="rounded-xl border border-green-200 bg-green-50 p-4 text-sm font-medium text-green-900">
+            Test submitted. Score {submissionNotice.score}/{submissionNotice.total}.
+            {showPersonalElo && Number.isFinite(submissionNotice.eloChange) && (
+              <> Elo change {submissionNotice.eloChange >= 0 ? '+' : ''}{submissionNotice.eloChange}.</>
+            )}
+          </div>
         )}
         {testExpirationNotice && (
-          <div role="status" className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm font-medium text-amber-950">{testExpirationNotice}</div>
+          <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm font-medium text-amber-950">{testExpirationNotice}</div>
         )}
         {startTestError && (
-          <div role="alert" className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm font-medium text-amber-950">{startTestError}</div>
+          <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm font-medium text-amber-950">{startTestError}</div>
         )}
 
         {/* Content */}
-        <div className="grid md:grid-cols-2 gap-6">
+        <div className="grid gap-6 sm:gap-8 md:grid-cols-2">
 
           {/* Available Tests */}
-          <div>
-            <h2 className="text-lg font-semibold mb-4 text-gray-800">
-              Available Tests
+          <section className="min-w-0" aria-labelledby="assigned-tests-heading">
+            <h2 id="assigned-tests-heading" className="text-lg font-semibold mb-4 text-gray-800">
+              Assigned Tests
             </h2>
 
             {availableTests.length === 0 ? (
@@ -1046,9 +1244,17 @@ if (view === 'student-dashboard' && user) {
                 {DEMO_MODE ? 'No fresh tests available. The shared student account can take each assignment once; ask the demo teacher to create a new assignment for another run.' : 'You’re all caught up. New tests from your teacher will appear here.'}
               </div>
             ) : (
-              <div className="space-y-3">
-                {availableTests.map((test) => (
-                  <div key={test.id} className="bg-white rounded-xl shadow p-4">
+              <div className="grid gap-4">
+                {availableTests.map((test) => {
+                  const needsApproval = test.has_session && !test.resume_available;
+                  let actionLabel = test.has_session ? 'Resume Test' : 'Start Test';
+                  if (startingTestId === test.id) actionLabel = 'Preparing test…';
+                  else if (test.assignment_closed) actionLabel = 'Assignment closed';
+                  else if (test.sequence_locked) actionLabel = 'Locked';
+                  else if (test.session_expired) actionLabel = 'Time expired';
+                  else if (needsApproval) actionLabel = 'Teacher approval required';
+
+                  return <div key={test.id} className="bg-white rounded-xl shadow p-4">
                     <h3 className="font-semibold text-gray-800 mb-1">
                       {test.name}
                     </h3>
@@ -1057,32 +1263,47 @@ if (view === 'student-dashboard' && user) {
                       {test.test_type === 'target' ? 'Target' : 'Sprint'} · {(test.problem_ids || []).length} questions ·{' '}
                       {test.time_limit} min
                     </p>
-                    {test.sequence_locked && <p className="mb-3 rounded-lg bg-gray-100 px-3 py-2 text-xs leading-5 text-gray-700">Complete the previous Target stage to unlock this test.</p>}
-                    {test.has_session && !test.session_expired && <p className="mb-3 rounded-lg bg-blue-50 px-3 py-2 text-xs leading-5 text-blue-900">{test.resume_approved ? `Your teacher approved resuming. Choose Resume Test to continue with ${formatRemainingTime(test.session_remaining_ms)} left.` : 'Your answers are saved. Ask your teacher to approve resuming this test in Analytics, then refresh this page.'}</p>}
-                    <p className="mb-3 text-xs leading-5 text-gray-600">{DEMO_MODE ? 'Demo scoring: ' : 'Scoring: '}{test.test_type === 'target' ? '2 points per correct answer.' : '1 point per correct answer.'} ELO updates separately for each problem.</p>
-                    {!DEMO_MODE && <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">Answers save as you work. Closing the test pauses it. Your teacher must approve before you can resume.</p>}
+                    <AssignmentDeadline test={test} />
+                    {!test.assignment_closed && (
+                      <>
+                        {test.sequence_locked && <p className="mb-3 rounded-lg bg-gray-100 px-3 py-2 text-xs leading-5 text-gray-700">Complete the previous Target stage to unlock this test.</p>}
+                        {test.has_session && !test.session_expired && (
+                          <p className="mb-3 rounded-lg bg-blue-50 px-3 py-2 text-xs leading-5 text-blue-900">
+                            {DEMO_MODE ? 'Your answers are saved. Choose Resume Test to continue.' : test.resume_approved
+                              ? `Your teacher approved resuming. Choose Resume Test to continue with up to ${formatRemainingTime(test.session_remaining_ms)} left.`
+                              : 'Your answers are saved. Ask your teacher to approve resuming this test, then refresh this page.'}
+                          </p>
+                        )}
+                        <p className="mb-3 text-xs leading-5 text-gray-600">{DEMO_MODE ? 'Demo scoring: ' : 'Scoring: '}{test.test_type === 'target' ? '2 points per correct answer.' : '1 point per correct answer.'} ELO updates separately for each problem.</p>
+                        {!DEMO_MODE && <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">Answers save as you work. Closing the test pauses it. Your teacher must approve before you can resume.</p>}
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => startTest(test)}
-                      disabled={startingTestId !== null || test.session_expired || test.sequence_locked || (test.has_session && !test.resume_approved)}
+                      disabled={startingTestId !== null || test.assignment_closed || test.session_expired || test.sequence_locked || needsApproval}
                       aria-busy={startingTestId === test.id}
                       className="w-full bg-[#2a61ba] hover:bg-[#20529f] disabled:cursor-not-allowed disabled:opacity-70 text-white py-2 rounded-lg text-sm font-medium"
                     >
-                      {startingTestId === test.id ? 'Preparing test…' : test.sequence_locked ? 'Locked' : test.session_expired ? 'Time expired' : test.has_session ? (test.resume_approved ? 'Resume Test' : 'Teacher approval required') : 'Start Test'}
+                      {actionLabel}
                     </button>
-                  </div>
-                ))}
+                  </div>;
+                })}
               </div>
             )}
-          </div>
+          </section>
 
           {/* Test History */}
-          <div>
-            <h2 className="text-lg font-semibold mb-4 text-gray-800">
+          <section className="min-w-0" aria-labelledby="test-history-heading">
+            <h2 id="test-history-heading" className="text-lg font-semibold mb-4 text-gray-800">
               Test History
             </h2>
+            {!DEMO_MODE && attempts.length > 0 && (
+              <button type="button" className="mb-3 text-sm font-semibold text-[#2a61ba] underline" onClick={() => downloadPracticeFile('/api/me/practice-history.json', 'practice-history.json', 'Could not download your practice history. Try again.')}>Download my practice history (JSON)</button>
+            )}
+            {scoreExportError && <p role="alert" className="mb-3 text-sm text-red-800">{scoreExportError}</p>}
             <p className="text-sm text-gray-500 mb-3">
-              Click View Details to see your answers and the solutions link (when your teacher releases them).
+              Choose View Details to review your results. Posted solutions appear after everyone submits or the assignment closes.
             </p>
 
             {attempts.length === 0 ? (
@@ -1090,12 +1311,14 @@ if (view === 'student-dashboard' && user) {
                 No completed tests
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="grid gap-4">
                 {attempts.map((attempt) => {
                   const test = tests.find(
                     (t) => t.id === attempt.test_id
                   );
-                  const delta = attempt.elo_after - attempt.elo_before;
+                  const delta = showPersonalElo && Number.isFinite(attempt.elo_before) && Number.isFinite(attempt.elo_after)
+                    ? attempt.elo_after - attempt.elo_before
+                    : null;
 
                   return (
                     <div
@@ -1113,16 +1336,11 @@ if (view === 'student-dashboard' && user) {
                         )}
                         %)
                       </p>
-                      <p
-                        className={`text-sm font-medium ${
-                          delta >= 0
-                            ? 'text-green-600'
-                            : 'text-red-600'
-                        }`}
-                      >
-                        ELO {delta >= 0 ? '+' : ''}
-                        {delta}
-                      </p>
+                      {delta !== null && (
+                        <p className={`text-sm font-medium ${delta >= 0 ? 'text-green-700' : 'text-red-700'}`}>
+                          Elo {delta >= 0 ? '+' : ''}{delta}
+                        </p>
+                      )}
                       <button
                         onClick={async () => {
                           try {
@@ -1141,12 +1359,12 @@ if (view === 'student-dashboard' && user) {
                 })}
               </div>
             )}
-          </div>
+          </section>
         </div>
 
         {/* Progress summary */}
-        <div className="progress-summary bg-white rounded-xl p-6 mt-8">
-          <h2 className="text-2xl font-semibold text-gray-800 mb-1">
+        <section className="progress-summary rounded-xl border border-gray-200 bg-white p-6" aria-labelledby="student-progress-heading">
+          <h2 id="student-progress-heading" className="text-2xl font-semibold text-gray-800 mb-1">
             Your progress
           </h2>
           <p className="text-sm text-gray-500 mb-4">
@@ -1154,10 +1372,12 @@ if (view === 'student-dashboard' && user) {
           </p>
 
           <div className="flex flex-wrap gap-4 justify-start">
-            <div className="inline-flex flex-col items-center bg-[#e6effb] px-6 py-4 rounded-xl" title="Skill rating based on problem difficulty and correctness; increases when you solve harder problems correctly, decreases when you miss easier ones">
-              <span className="text-xs text-gray-600 mb-1">Overall ELO</span>
-              <span className="text-4xl font-bold text-[#2a61ba]">{user.elo}</span>
-            </div>
+            {showPersonalElo && (
+              <div className="inline-flex flex-col items-center bg-[#e6effb] px-6 py-4 rounded-xl">
+                <span className="text-xs text-gray-600 mb-1">Your Elo rating</span>
+                <span className="text-4xl font-bold text-[#2a61ba]">{user.elo}</span>
+              </div>
+            )}
             {typeof user.cumulative_score === 'number' && (
               <div className="inline-flex flex-col items-center bg-white border border-gray-200 px-6 py-4 rounded-xl" title="Sprint problems correct + 2× target problems correct">
                 <span className="text-xs text-gray-600 mb-1">Cumulative Score</span>
@@ -1167,9 +1387,11 @@ if (view === 'student-dashboard' && user) {
               </div>
             )}
           </div>
-          <p className="mt-3 max-w-xl text-xs leading-5 text-gray-600">
-            ELO is a skill estimate that adjusts based on which problems you solve correctly. It is not a grade. Class averages are anonymous and shown only when the group is large enough.
-          </p>
+          {(showPersonalElo || classEloStatus === 'available') && (
+            <p className="mt-3 max-w-xl text-xs leading-5 text-gray-600">
+              Elo estimates skill based on problem difficulty and which problems you solve correctly.
+            </p>
+          )}
           {classEloStatus !== 'idle' && (
             <div className="mt-4 max-w-sm rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 text-left" aria-live="polite">
               <h3 className="text-sm font-semibold text-gray-800">Anonymous class ELO average</h3>
@@ -1189,7 +1411,7 @@ if (view === 'student-dashboard' && user) {
               )}
             </div>
           )}
-        </div>
+        </section>
 
 
         {attemptDetails && (
@@ -1200,20 +1422,12 @@ if (view === 'student-dashboard' && user) {
               </div>
               <p className="text-sm text-gray-600 mb-4">
                 Score: {attemptDetails.attempt.score}/{attemptDetails.attempt.total}
-                {attemptDetails.attempt.elo_after != null && (
-                  <span className="ml-2">ELO: {attemptDetails.attempt.elo_before} → {attemptDetails.attempt.elo_after}</span>
+                {showPersonalElo && attemptDetails.attempt.elo_after != null && (
+                  <span className="ml-2">Elo {attemptDetails.attempt.elo_before} → {attemptDetails.attempt.elo_after}</span>
                 )}
               </p>
               {attemptDetails.showAnswers && attemptDetails.problems?.length > 0 ? (
                 <div className="space-y-4">
-                  {attemptDetails.solutionsLink && (
-                    <div className="mb-4 p-3 bg-[#e6effb] rounded-lg border border-[#2a61ba]/30">
-                      <span className="text-sm font-medium text-gray-700">Solutions: </span>
-                      <a href={attemptDetails.solutionsLink} target="_blank" rel="noopener noreferrer" className="text-[#2a61ba] hover:underline font-medium">
-                        View solutions →
-                      </a>
-                    </div>
-                  )}
                   {attemptDetails.problems.map((item, idx) => (
                     <div key={item.problem_id} className={`border rounded-lg p-4 ${item.correct ? 'border-green-200 bg-green-50/50' : 'border-red-200 bg-red-50/50'}`}>
                       <p className="text-xs text-gray-500 mb-1">Question {idx + 1}</p>
@@ -1229,17 +1443,17 @@ if (view === 'student-dashboard' && user) {
                           </>
                         )}
                       </p>
+                      <WorkedSolution text={item.solution} origin={item.solution_origin} note={item.solution_note} images={item.solution_images} token={token} />
                     </div>
                   ))}
                 </div>
               ) : (
                 <p className="text-sm text-gray-500">
-                  {attemptDetails.showAnswers ? 'No problem details available.' : 'Answers and the solutions link will appear here when your teacher releases them.'}
+                  {attemptDetails.showAnswers ? 'No problem details available.' : 'Posted solutions will appear here after everyone submits or the assignment closes.'}
                 </p>
               )}
           </AccessibleDialog>
         )}
-        </div>
       </main>
     </>
   );
@@ -1289,6 +1503,11 @@ if (view === 'teacher-dashboard' && user) {
                     <p className="text-sm text-gray-500 mb-3">
                       {(test.problem_ids || []).length} questions • {test.time_limit} min
                     </p>
+                    {!DEMO_MODE && Number.isFinite(test.assigned_student_count) && (
+                      <p className="mb-2 text-sm text-gray-600">Assigned to {test.assigned_student_count} {test.assigned_student_count === 1 ? 'student' : 'students'}</p>
+                    )}
+                    <AssignmentDeadline test={test} />
+                    {!DEMO_MODE && <p className="mb-1 text-sm font-medium text-gray-700">{test.solutions_posted ? 'Solutions posted' : test.answers_released ? 'Correct answers posted' : 'Solutions not posted'}</p>}
 
                     {DEMO_MODE ? (
                       <div>
@@ -1302,12 +1521,12 @@ if (view === 'teacher-dashboard' && user) {
                         <button
                           type="button"
                           onClick={async () => {
-                            await loadTestAnalytics(test.id);
-                            setView('test-analytics');
+                            setSolutionUpdateError('');
+                            if (await loadTestAnalytics(test.id)) setView('manage-test');
                           }}
                           className="min-h-10 text-sm text-[#2a61ba] font-medium hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#007bb8]"
                         >
-                          View Analytics →
+                          Manage Test
                         </button>
                         <button
                           type="button"
@@ -1387,22 +1606,40 @@ if (view === 'teacher-dashboard' && user) {
           </div>}
         </div>
         <section className="mt-8 rounded-xl border border-gray-200 bg-white p-4 shadow-sm" aria-labelledby="elo-visibility-title">
-          <h2 id="elo-visibility-title" className="text-sm font-semibold text-gray-900">Anonymous class ELO average</h2>
-          <label className="mt-2 flex items-start gap-3 text-sm text-gray-700">
-            <input
-              type="checkbox"
-              checked={studentClassEloVisible}
-              disabled={teacherSettingsLoading || teacherSettingsSaving || Boolean(teacherSettingsError)}
-              onChange={event => updateStudentClassEloVisibility(event.target.checked)}
-              aria-describedby="elo-visibility-help"
-              className="mt-1"
-            />
-            <span>Show the anonymous class ELO average to students</span>
-          </label>
-          <p id="elo-visibility-help" className="ml-7 mt-1 text-xs leading-5 text-gray-600">
-            The server suppresses the average when the class is too small to protect student privacy. Individual student ratings remain part of each student’s progress view.
-          </p>
-          {teacherSettingsLoading && <p className="ml-7 mt-2 text-sm text-gray-600" role="status">Loading saved setting…</p>}
+          <h2 id="elo-visibility-title" className="text-sm font-semibold text-gray-900">Student Elo visibility</h2>
+          <fieldset disabled={teacherSettingsLoading || Boolean(teacherSettingsError)} className="mt-2 space-y-2" aria-labelledby="elo-visibility-title">
+            <div>
+              <label className="flex min-h-8 items-center gap-3 text-sm text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={teacherSettings?.studentPersonalEloVisible === true}
+                  aria-disabled={teacherSettingsSaving}
+                  onChange={event => updateTeacherSettings({ studentPersonalEloVisible: event.target.checked })}
+                  aria-describedby="personal-elo-visibility-help"
+                />
+                <span>Let students see their own Elo rating</span>
+              </label>
+              <p id="personal-elo-visibility-help" className="ml-7 text-xs leading-5 text-gray-600">
+                Students can see their rating and how it changes after each test.
+              </p>
+            </div>
+            <div>
+              <label className="flex min-h-8 items-center gap-3 text-sm text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={teacherSettings?.studentClassEloVisible === true}
+                  aria-disabled={teacherSettingsSaving}
+                  onChange={event => updateTeacherSettings({ studentClassEloVisible: event.target.checked })}
+                  aria-describedby="class-elo-visibility-help"
+                />
+                <span>Show the anonymous class Elo average to students</span>
+              </label>
+              <p id="class-elo-visibility-help" className="ml-7 text-xs leading-5 text-gray-600">
+                The class needs at least five active students to show the average.
+              </p>
+            </div>
+          </fieldset>
+          {teacherSettingsLoading && <p className="ml-7 mt-2 text-sm text-gray-600" role="status">Loading saved settings…</p>}
           {teacherSettingsSaving && <p className="ml-7 mt-2 text-sm text-gray-600" role="status">Saving setting…</p>}
           {teacherSettingsError && (
             <div className="ml-7 mt-2 flex flex-wrap items-center gap-3">
@@ -1463,11 +1700,17 @@ if (DEMO_MODE && view === 'test-analytics' && user?.role === 'teacher') {
   );
 }
 
-if (view === 'test-analytics' && user && selectedTestAnalytics) {
+if (view === 'manage-test' && user?.role === 'teacher' && selectedTestAnalytics) {
   const test = tests.find(t => t.id === selectedTestAnalytics.testId);
   const attempts = selectedTestAnalytics.attempts || [];
   const sessions = selectedTestAnalytics.sessions || [];
   const problemIds = test?.problem_ids || [];
+  const solutionCount = test?.solution_count ?? 0;
+  const answerOnly = solutionCount === 0 && !test?.solutions_posted;
+  const postingField = answerOnly ? 'answers_released' : 'solutions_posted';
+  const posted = test?.[postingField] === true;
+  const visible = answerOnly ? test?.answers_visible : test?.solutions_visible;
+  const reviewContent = answerOnly ? 'correct answers' : 'solutions';
 
   // Student accuracies (already have score/total per attempt)
   const studentAccuracies = attempts.map(a => ({
@@ -1501,57 +1744,53 @@ if (view === 'test-analytics' && user && selectedTestAnalytics) {
           >
             ← Back to Dashboard
           </button>
-          <h1 className="text-lg font-semibold text-gray-800">
-            Analytics: {test?.name || 'Test'}
-          </h1>
+          <div>
+            <h1 ref={manageHeadingRef} tabIndex={-1} className="text-lg font-semibold text-gray-800">Manage Test</h1>
+            {test && <p className="mt-1 text-sm text-gray-700">{test.name}{test.target_stage && ` · Target stage ${test.target_stage} of 4`}</p>}
+          </div>
           <span />
         </div>
 
         <div className="space-y-6">
-          <div className="bg-white rounded-xl shadow p-6">
-            <h2 className="text-base font-semibold text-gray-800 mb-4">Test Settings</h2>
-            <div className="space-y-3">
-              <div>
-                <label className="block text-sm text-gray-600 mb-1">Solutions link (shown to students when answers are released)</label>
-                <input
-                  type="url"
-                  value={analyticsSolutionsLink}
-                  onChange={(e) => setAnalyticsSolutionsLink(e.target.value)}
-                  placeholder="https://..."
-                  className="w-full px-3 py-2 border rounded-lg text-sm"
-                />
+          <section className="rounded-xl bg-white p-6 shadow" aria-labelledby="test-solutions-heading">
+            <h2 id="test-solutions-heading" className="text-base font-semibold text-gray-800">{answerOnly ? 'Correct answers' : 'Student solutions'}</h2>
+            <p role="status" className="mt-2 text-sm font-semibold text-gray-900">
+              {posted ? (visible ? 'Posted · Visible to students who submitted' : 'Posted · Scheduled') : 'Not posted'}
+            </p>
+            <p className="mt-2 text-sm text-gray-600">
+              {answerOnly
+                ? 'Worked solutions are unavailable for this test. Students can see posted correct answers after everyone submits or the assignment closes.'
+                : `Worked solutions are available for ${solutionCount} of ${problemIds.length} problems in this test. Students can see posted solutions and correct answers in their results after everyone submits or the assignment closes.`}
+            </p>
+            {solutionUpdateError && <p role="alert" className="mt-3 text-sm text-red-800">{solutionUpdateError}</p>}
+            <button
+              type="button"
+              onClick={() => updateStudentReview(test, postingField)}
+              disabled={!test || solutionUpdateBusy}
+              className={`mt-4 disabled:cursor-not-allowed disabled:opacity-60 ${posted ? 'folio-secondary' : 'folio-primary'}`}
+            >
+              {solutionUpdateBusy ? (posted ? 'Unposting…' : 'Posting…') : `${posted ? 'Unpost' : 'Post'} ${reviewContent}`}
+            </button>
+            {!answerOnly && test?.answers_released && (
+              <div className="mt-5 border-t border-gray-200 pt-4">
+                <p className="text-sm font-semibold text-gray-900" role="status">
+                  {test.answers_visible ? 'Correct answers posted · Visible to students who submitted' : 'Correct answers posted · Scheduled'}
+                </p>
+                <p className="mt-2 text-sm text-gray-600">
+                  Correct answers were posted separately for this test.
+                  {test.solutions_posted && ' They will remain visible while solutions are posted.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => updateStudentReview(test, 'answers_released')}
+                  disabled={solutionUpdateBusy}
+                  className="folio-secondary mt-3 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {solutionUpdateBusy ? 'Updating…' : 'Unpost correct answers'}
+                </button>
               </div>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={analyticsAnswersReleased}
-                  onChange={(e) => setAnalyticsAnswersReleased(e.target.checked)}
-                />
-                <span className="text-sm">Release answers to students (they can see correct answers and solutions link)</span>
-              </label>
-              <button
-                onClick={async () => {
-                  try {
-                    await api.put(`/api/tests/${test?.id}`, {
-                      solutions_link: analyticsSolutionsLink,
-                      answers_released: analyticsAnswersReleased
-                    });
-                    const t = tests.find(x => x.id === test?.id);
-                    if (t) {
-                      t.solutions_link = analyticsSolutionsLink;
-                      t.answers_released = analyticsAnswersReleased;
-                    }
-                    alert('Settings saved');
-                  } catch (err) {
-                    alert(err.response?.data?.error || 'Failed to save');
-                  }
-                }}
-                className="px-4 py-2 bg-[#2a61ba] text-white rounded-lg text-sm font-medium hover:bg-[#20529f]"
-              >
-                Save settings
-              </button>
-            </div>
-          </div>
+            )}
+          </section>
 
           <div className="bg-white rounded-xl shadow p-6">
             <h2 className="text-base font-semibold text-gray-800 mb-2">In-progress and paused tests</h2>
@@ -1565,7 +1804,7 @@ if (view === 'test-analytics' && user && selectedTestAnalytics) {
                   <div key={session.student_id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 p-3">
                     <div>
                       <p className="font-medium text-gray-800">{session.username}</p>
-                      <p className="text-sm text-gray-600">{session.session_state === 'active' ? 'Active now' : session.session_state === 'paused' ? 'Paused' : 'Connection lost'} · {formatRemainingTime(session.remaining_ms)} remaining</p>
+                      <p className="text-sm text-gray-600">{session.session_state === 'closed' ? 'Assignment closed' : session.session_state === 'active' ? 'Active now' : session.session_state === 'paused' ? 'Paused' : 'Connection lost'} · {formatRemainingTime(session.remaining_ms)} remaining</p>
                     </div>
                     <button
                       type="button"
@@ -1578,14 +1817,14 @@ if (view === 'test-analytics' && user && selectedTestAnalytics) {
                           await loadTestAnalytics(test.id);
                           setSessionResumeNotice(`${session.username} may resume with ${formatRemainingTime(data.remainingMs)} remaining. Ask them to refresh their dashboard and choose Resume Test. The timer is paused until then.`);
                         } catch (error) {
-                          setSessionResumeNotice(error.response?.data?.error || 'Could not resume this test. Refresh the analytics and try again.');
+                          setSessionResumeNotice(error.response?.data?.error || 'Could not resume this test. Reopen Manage Test and try again.');
                         } finally {
                           setResumingSessionStudentId(null);
                         }
                       }}
                       className="rounded-lg bg-[#2a61ba] px-4 py-2 text-sm font-semibold text-white hover:bg-[#20529f] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      {resumingSessionStudentId === session.student_id ? 'Approving…' : session.resume_approved ? 'Approved' : session.can_resume ? 'Approve resume' : session.session_state === 'active' ? 'In progress' : 'No time left'}
+                      {resumingSessionStudentId === session.student_id ? 'Approving…' : session.remaining_ms <= 0 ? 'No time left' : session.resume_approved ? 'Approved' : session.can_resume ? 'Approve resume' : 'In progress'}
                     </button>
                   </div>
                 ))}
@@ -1594,7 +1833,11 @@ if (view === 'test-analytics' && user && selectedTestAnalytics) {
           </div>
 
           <div className="bg-white rounded-xl shadow p-6">
-            <h2 className="text-base font-semibold text-gray-800 mb-4">Student Accuracies</h2>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-gray-800">Student Accuracies</h2>
+              {test && <button type="button" className="min-h-10 rounded-lg border px-3 text-sm font-semibold text-[#2a61ba]" onClick={() => downloadPracticeFile(`/api/tests/${test.id}/scores.csv`, `practice-scores-${test.id}.csv`, 'Could not download practice scores. Try again.')}>Download practice scores (CSV)</button>}
+            </div>
+            {scoreExportError && <p className="mb-3 text-sm text-red-800" role="alert">{scoreExportError}</p>}
             {studentAccuracies.length === 0 ? (
               <p className="text-gray-500 text-sm">No attempts yet</p>
             ) : (
@@ -1653,14 +1896,6 @@ if (view === 'test-analytics' && user && selectedTestAnalytics) {
                 </p>
                 {attemptDetails.showAnswers && attemptDetails.problems?.length > 0 ? (
                   <div className="space-y-4">
-                    {attemptDetails.solutionsLink && (
-                      <div className="mb-4 p-3 bg-[#e6effb] rounded-lg border border-[#2a61ba]/30">
-                        <span className="text-sm font-medium text-gray-700">Solutions: </span>
-                        <a href={attemptDetails.solutionsLink} target="_blank" rel="noopener noreferrer" className="text-[#2a61ba] hover:underline font-medium">
-                          View solutions →
-                        </a>
-                      </div>
-                    )}
                     {attemptDetails.problems.map((item, idx) => (
                       <div key={item.problem_id} className={`border rounded-lg p-4 ${item.correct ? 'border-green-200 bg-green-50/50' : 'border-red-200 bg-red-50/50'}`}>
                         <p className="text-xs text-gray-500 mb-1">Question {idx + 1}</p>
@@ -1681,7 +1916,7 @@ if (view === 'test-analytics' && user && selectedTestAnalytics) {
                   </div>
                 ) : (
                   <p className="text-sm text-gray-500">
-                    {attemptDetails.showAnswers ? 'No problem details available.' : 'Full submission details visible to teacher.'}
+                    {attemptDetails.showAnswers ? 'No problem details available.' : 'Per-question details appear when everyone submits or the assignment closes.'}
                   </p>
                 )}
             </AccessibleDialog>
@@ -1698,7 +1933,9 @@ if (view === 'prototype-insights' && DEMO_MODE && user?.role === 'teacher') {
   return (
     <>
       <DemoBanner />
-      <PrototypeInsights api={api} onBack={() => setView('teacher-dashboard')} />
+      <DeferredScreen onBack={() => setView('teacher-dashboard')}>
+        <PrototypeInsights api={api} onBack={() => setView('teacher-dashboard')} />
+      </DeferredScreen>
     </>
   );
 }
@@ -1723,31 +1960,44 @@ if (view === 'register-students' && user) {
 
         <div className="bg-white rounded-xl shadow p-6 mb-6">
           <h2 className="text-base font-semibold text-gray-800 mb-4">Add a student</h2>
-          <div className="flex flex-wrap gap-3 items-end">
-            <input
-              type="text"
-              placeholder="Username"
-              value={newStudent.username}
-              onChange={(e) => setNewStudent({ ...newStudent, username: e.target.value })}
-              className="border rounded-lg px-4 py-2 flex-1 min-w-[120px]"
-            />
-            <input
-              type="password"
-              placeholder="Password"
-              autoComplete="new-password"
-              value={newStudent.password}
-              onChange={(e) => setNewStudent({ ...newStudent, password: e.target.value })}
-              className="border rounded-lg px-4 py-2 flex-1 min-w-[120px]"
-            />
-            <button
-              type="button"
-              onClick={() => registerStudent()}
-              className="bg-[#2a61ba] hover:bg-[#20529f] text-white px-5 py-2 rounded-lg font-medium"
-            >
-              Add student
-            </button>
-          </div>
-          <p className="mt-2 text-xs leading-5 text-gray-600">Use at least 12 characters. Passwords are limited to 72 UTF-8 bytes.</p>
+          <form onSubmit={registerStudent} className="space-y-3">
+            <div className="flex flex-wrap gap-3 items-end">
+              <div className="flex-1 min-w-36">
+                <label htmlFor="new-student-username" className="mb-1 block text-sm font-medium text-gray-700">Username</label>
+                <input
+                  id="new-student-username"
+                  type="text"
+                  placeholder="Username"
+                  autoComplete="off"
+                  maxLength={50}
+                  required
+                  value={newStudent.username}
+                  onChange={(event) => setNewStudent({ ...newStudent, username: event.target.value })}
+                  className="w-full border rounded-lg px-4 py-2"
+                />
+              </div>
+              <div className="flex-1 min-w-36">
+                <label htmlFor="new-student-password" className="mb-1 block text-sm font-medium text-gray-700">Password</label>
+                <input
+                  id="new-student-password"
+                  type="password"
+                  placeholder="Password"
+                  autoComplete="new-password"
+                  minLength={12}
+                  aria-describedby="new-student-password-help"
+                  required
+                  value={newStudent.password}
+                  onChange={(event) => setNewStudent({ ...newStudent, password: event.target.value })}
+                  className="w-full border rounded-lg px-4 py-2"
+                />
+              </div>
+              <button type="submit" disabled={studentRegistrationBusy} className="bg-[#2a61ba] hover:bg-[#20529f] text-white px-5 py-2 rounded-lg font-medium disabled:opacity-60">
+                {studentRegistrationBusy ? 'Adding student…' : 'Add student'}
+              </button>
+            </div>
+            <p id="new-student-password-help" className="text-xs leading-5 text-gray-600">Use at least 12 characters. Passwords are limited to 72 UTF-8 bytes.</p>
+            {studentRegistrationNotice && <p role={studentRegistrationNotice.error ? 'alert' : 'status'} className={studentRegistrationNotice.error ? 'text-sm text-red-800' : 'text-sm text-green-800'}>{studentRegistrationNotice.message}</p>}
+          </form>
         </div>
 
         <div className="bg-white rounded-xl shadow">
@@ -1849,7 +2099,7 @@ if (view === 'student-profile' && user) {
               <span className="text-2xl font-bold text-[#2a61ba]">{selectedStudent.elo}</span>
             </div>
             <div className="inline-flex flex-col items-center bg-white border border-gray-200 px-6 py-4 rounded-xl" title="Sprint problems correct + 2× target problems correct">
-              <span className="text-xs text-gray-600 mb-1">Cumulative Score</span>
+              <span className="text-xs text-gray-600 mb-1">Practice points</span>
               <span className="text-2xl font-bold text-[#2a61ba]">{selectedStudent.cumulative_score ?? 0}</span>
             </div>
           </div>
@@ -1866,9 +2116,7 @@ if (view === 'student-profile' && user) {
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex-1 min-w-0">
                       <p className="text-xs text-gray-500 mb-1">{item.test_name} • {new Date(item.completed_at).toLocaleDateString()}</p>
-                      <div className="text-sm text-gray-800">
-                        <ProblemStatement problem={item} token={token} />
-                      </div>
+                      <div className="text-sm text-gray-800"><ProblemStatement problem={item} token={token} /></div>
                       {!item.correct && item.student_answer != null && (
                         <p className="text-sm mt-2 text-red-600">
                           Your answer: <span className="font-medium">{String(item.student_answer)}</span>
@@ -1884,6 +2132,8 @@ if (view === 'student-profile' && user) {
             </div>
           )}
         </div>
+
+        {!DEMO_MODE && <ManagedPasswordReset key={selectedStudent.id} api={api} account={selectedStudent} />}
 
         {!DEMO_MODE && <section className="mt-6 rounded-xl border border-red-200 bg-white p-6" aria-labelledby="remove-student-heading">
           <h2 id="remove-student-heading" className="text-base font-semibold text-gray-900">Remove student</h2>
@@ -1903,10 +2153,11 @@ if (view === 'account-settings' && user) {
       <div className="mx-auto max-w-2xl">
         <DemoBanner />
         <section className="rounded-2xl bg-white p-6 shadow sm:p-8">
-          <button type="button" onClick={mustChangePassword ? handleLogout : () => { setView(accountReturnView); setAccountNotice(''); }} className="mb-5 text-sm font-medium text-[#2a61ba] hover:underline">{mustChangePassword ? 'Sign out' : '← Back'}</button>
+          {mustChangePassword ? <button type="button" onClick={handleLogout} className="mb-5 text-sm font-medium text-[#2a61ba] hover:underline">Sign out</button>
+            : <button type="button" onClick={() => { setView(accountReturnView); setAccountNotice(''); }} className="mb-5 text-sm font-medium text-[#2a61ba] hover:underline">← Back</button>}
           <p className="text-sm font-semibold uppercase tracking-wide text-[#2a61ba]">Account</p>
-          <h1 className="mt-1 text-2xl font-bold text-gray-900">{mustChangePassword ? 'Set your password' : 'Account settings'}</h1>
-          <p className="mt-2 text-sm leading-6 text-gray-600">Signed in as <strong>{user.username}</strong>. {mustChangePassword ? 'Enter your temporary password and choose a new password to continue.' : 'Verify your current password to change your username or password.'}</p>
+          <h1 className="mt-1 text-2xl font-bold text-gray-900">{mustChangePassword ? 'Choose a new password' : 'Account settings'}</h1>
+          <p className="mt-2 text-sm leading-6 text-gray-600">Signed in as <strong>{user.username}</strong>. {mustChangePassword ? 'Replace your temporary password to continue.' : 'Verify your current password to change your username or password.'}</p>
           {accountNotice && <p role="status" className="mt-5 rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-900">{accountNotice}</p>}
           <form onSubmit={saveAccountSettings} className="mt-6 space-y-5">
             {!mustChangePassword && <div>
@@ -1920,38 +2171,78 @@ if (view === 'account-settings' && user) {
             <div className="grid gap-5 sm:grid-cols-2">
               <div>
                 <label htmlFor="account-new-password" className="mb-1.5 block text-sm font-medium text-gray-700">New password {!mustChangePassword && <span className="font-normal text-gray-500">(optional)</span>}</label>
-                <input id="account-new-password" type="password" autoComplete="new-password" minLength={12} required={mustChangePassword} value={accountForm.newPassword} onChange={event => setAccountForm({ ...accountForm, newPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
+                <input id="account-new-password" type="password" autoComplete="new-password" required={mustChangePassword} minLength={12} value={accountForm.newPassword} onChange={event => setAccountForm({ ...accountForm, newPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
                 <p className="mt-1 text-xs text-gray-500">Use at least 12 characters.</p>
               </div>
               <div>
                 <label htmlFor="account-confirm-password" className="mb-1.5 block text-sm font-medium text-gray-700">Confirm new password</label>
-                <input id="account-confirm-password" type="password" autoComplete="new-password" required={mustChangePassword} value={accountForm.confirmPassword} onChange={event => setAccountForm({ ...accountForm, confirmPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
+                <input id="account-confirm-password" type="password" autoComplete="new-password" value={accountForm.confirmPassword} onChange={event => setAccountForm({ ...accountForm, confirmPassword: event.target.value })} className="w-full rounded-lg border border-gray-300 px-3 py-2.5" />
               </div>
             </div>
             {accountError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{accountError}</p>}
-            <button type="submit" disabled={accountBusy || !accountForm.currentPassword || (!accountForm.username.trim() && !accountForm.newPassword)} className="w-full rounded-lg bg-[#2a61ba] px-4 py-3 font-semibold text-white hover:bg-[#20529f] disabled:cursor-not-allowed disabled:opacity-50">{accountBusy ? 'Saving…' : (mustChangePassword ? 'Set password' : 'Save account settings')}</button>
+            <button type="submit" disabled={accountBusy || !accountForm.currentPassword || (!accountForm.username.trim() && !accountForm.newPassword)} className="w-full rounded-lg bg-[#2a61ba] px-4 py-3 font-semibold text-white hover:bg-[#20529f] disabled:cursor-not-allowed disabled:opacity-50">{accountBusy ? 'Saving…' : mustChangePassword ? 'Set password' : 'Save account settings'}</button>
           </form>
+          <PublicAppLinks options={authOptions} />
         </section>
       </div>
     </main>
   );
 }
 
+if (view === 'review-assignment' && user?.role === 'teacher' && reviewedAssignment) {
+  const { payload, studentCount } = reviewedAssignment;
+  return <AssignmentConfirmation
+    key="review"
+    name={payload.name}
+    studentCount={studentCount}
+    problemIds={payload.problemIds}
+    problems={problems}
+    target={payload.testType === 'target'}
+    dueDate={payload.dueDate}
+    timeZone={payload.dueTimeZone}
+    timeLimit={payload.timeLimit}
+    showRoster={!DEMO_MODE}
+    busy={assigningTest}
+    error={createTestError}
+    onBack={() => setView('create-test')}
+    onConfirm={createTest}
+  />;
+}
+
+if (view === 'assignment-confirmed' && user?.role === 'teacher' && createdAssignment) {
+  return <AssignmentConfirmation
+    key="confirmed"
+    {...createdAssignment}
+    problems={problems}
+    showRoster={!DEMO_MODE}
+    confirmed
+    onConfirm={() => {
+      setCreatedAssignment(null);
+      setView('teacher-dashboard');
+    }}
+  />;
+}
+
 if (view === 'create-test' && user) {
+  const needsImageDescription = problem => Boolean(problem.image_url && !problem.image_alt?.trim());
+  const requiredCount = newTest.testType === 'target' ? 8 : newTest.contestFormat ? 30 : null;
+  const selectedCount = testSelectionMode === 'random' ? Number(randomCriteria.count) : newTest.problemIds.length;
   const changeTestType = (type) => {
-    setNewTest(current => ({ ...current, testType: type }));
+    setNewTest(current => ({ ...current, testType: type, ...(current.contestFormat && { timeLimit: type === 'target' ? 6 : 40 }) }));
     if (type === 'target') setRandomCriteria(current => ({ ...current, count: '8' }));
-    else setRandomCriteria(current => ({ ...current, count: current.count === '8' ? '10' : current.count }));
+    else setRandomCriteria(current => ({ ...current, count: newTest.contestFormat ? '30' : current.count === '8' ? '10' : current.count }));
   };
-  const randomEligibleCount = problems.filter(problem => {
+  const randomCandidates = testSelectionMode === 'random' ? problems.filter(problem => {
     const metadata = getCatalogMetadata(problem, DEMO_MODE);
     const elo = Number(problem.elo);
-    return (!randomCriteria.year || metadata.year === String(randomCriteria.year))
+    return !needsImageDescription(problem)
+      && (!randomCriteria.year || metadata.year === String(randomCriteria.year))
       && (!randomCriteria.level || metadata.level === randomCriteria.level)
       && (!randomCriteria.round || metadata.round === randomCriteria.round)
       && (randomCriteria.minElo === '' || elo >= Number(randomCriteria.minElo))
       && (randomCriteria.maxElo === '' || elo <= Number(randomCriteria.maxElo));
-  }).length;
+  }) : [];
+  const randomEligibleCount = randomCandidates.length;
   const randomEloRangeValid = [randomCriteria.minElo, randomCriteria.maxElo].every(value => value === '' || (/^\d+$/.test(value) && Number(value) >= 0 && Number(value) <= 3000))
     && (randomCriteria.minElo === '' || randomCriteria.maxElo === '' || Number(randomCriteria.minElo) <= Number(randomCriteria.maxElo));
   const randomSelectionValid = /^\d+$/.test(randomCriteria.count)
@@ -1960,9 +2251,17 @@ if (view === 'create-test' && user) {
     && (newTest.testType !== 'target' || Number(randomCriteria.count) === 8)
     && randomEloRangeValid
     && randomEligibleCount >= Number(randomCriteria.count);
-  const hiddenSelectedProblemCount = newTest.problemIds.filter(
-    id => !visibleCatalogProblems.some(problem => problem.id === id)
-  ).length;
+  const visibleProblemIds = new Set(visibleCatalogProblems.map(problem => problem.id));
+  const selectedIds = new Set(newTest.problemIds);
+  const hiddenSelectedProblemCount = newTest.problemIds.filter(id => !visibleProblemIds.has(id)).length;
+  const selectionLimit = requiredCount ?? 200;
+  const catalogReady = teacherCatalogStatus === 'ready';
+  const canReview = catalogReady && selectedCount > 0
+    && (requiredCount === null || selectedCount === requiredCount)
+    && (DEMO_MODE || (students.length > 0 && newTest.selectedStudentIds?.length !== 0))
+    && (testSelectionMode !== 'random' || randomSelectionValid)
+    && newTest.name.trim() && newTest.dueDate
+    && Number.isInteger(Number(newTest.timeLimit)) && Number(newTest.timeLimit) >= 1 && Number(newTest.timeLimit) <= 240;
   return (
     <div className="min-h-screen bg-[#f1f6fd] flex justify-center">
       <div className="w-full max-w-4xl p-6">
@@ -1980,7 +2279,10 @@ if (view === 'create-test' && user) {
           <span />
         </div>
 
-        <form onSubmit={event => { event.preventDefault(); createTest(); }} className="bg-white rounded-xl shadow p-5 sm:p-8 space-y-6">
+        <form onSubmit={event => {
+          event.preventDefault();
+          if (canReview) reviewAssignment(randomCandidates);
+        }} className="bg-white rounded-xl shadow p-5 sm:p-8 space-y-6">
           <div>
             <label htmlFor="new-test-name" className="mb-2 block text-sm font-medium text-gray-700">Test name</label>
             <input
@@ -1997,14 +2299,16 @@ if (view === 'create-test' && user) {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="new-test-due-date" className="mb-2 block text-sm font-medium text-gray-700">Due date</label>
-            <input
-              id="new-test-due-date"
-              type="date"
-              required
-              className="w-full border rounded-lg px-4 py-3"
-              value={newTest.dueDate}
-              onChange={(e) => { setNewTest({ ...newTest, dueDate: e.target.value }); setCreateTestError(''); }}
-            />
+              <input
+                id="new-test-due-date"
+                type="date"
+                required
+                className="w-full border rounded-lg px-4 py-3"
+                value={newTest.dueDate}
+                aria-describedby="new-test-due-date-help"
+                onChange={(e) => { setNewTest({ ...newTest, dueDate: e.target.value }); setCreateTestError(''); }}
+              />
+              <p id="new-test-due-date-help" className="mt-1.5 text-xs text-gray-600">The assignment closes at the end of this day in {teacherTimeZone.replaceAll('_', ' ')}.</p>
             </div>
             <div>
               <label htmlFor="new-test-time-limit" className="mb-2 block text-sm font-medium text-gray-700">Time limit (minutes)</label>
@@ -2015,6 +2319,7 @@ if (view === 'create-test' && user) {
               max={240}
               step={1}
               required
+              readOnly={newTest.contestFormat}
               className="w-full border rounded-lg px-4 py-3"
               value={newTest.timeLimit}
               onChange={(e) => setNewTest({ ...newTest, timeLimit: e.target.value === '' ? '' : Number(e.target.value) })}
@@ -2048,11 +2353,68 @@ if (view === 'create-test' && user) {
                 />
                 <div>
                   <span className="font-medium text-gray-800">Target</span>
-                  <p className="text-sm text-gray-500 mt-0.5">8 problems become four ordered tests of 2 problems each. Students unlock each test after submitting the one before it. {DEMO_MODE ? 'Fictional demo scoring: 2× correct answers.' : 'Counts toward MATHCOUNTS score as 2× correct answers.'}</p>
+                  <p className="text-sm text-gray-600 mt-0.5">Four pairs of problems. Students unlock each pair after submitting the previous pair. Each correct answer earns 2 practice points.</p>
                 </div>
               </label>
             </div>
           </fieldset>
+
+          <label className="flex items-start gap-3 rounded-lg border border-gray-200 p-4 text-sm text-gray-800">
+            <input
+              type="checkbox"
+              checked={newTest.contestFormat}
+              className="mt-1"
+              onChange={event => {
+                const contestFormat = event.target.checked;
+                setNewTest(current => ({ ...current, contestFormat, ...(contestFormat && { timeLimit: current.testType === 'target' ? 6 : 40 }) }));
+                if (contestFormat) setRandomCriteria(current => ({ ...current, count: newTest.testType === 'target' ? '8' : '30' }));
+              }}
+            />
+            <span>
+              <span className="block font-medium">Use competition timing and question counts</span>
+              <span className="mt-1 block text-gray-600">Sprint uses 30 questions in 40 minutes. Target uses four pairs with 6 minutes per pair.</span>
+            </span>
+          </label>
+
+          {!DEMO_MODE && (
+            <fieldset className="rounded-lg border border-gray-200 p-4" aria-describedby="assignment-roster-help">
+              <legend className="px-1 text-sm font-medium text-gray-700">Assign to</legend>
+              <p id="assignment-roster-help" className="mb-2 text-sm text-gray-600">Only the students selected at creation can take this assignment.</p>
+              {students.length === 0 ? (
+                <button type="button" className="text-sm font-semibold text-[#2a61ba] underline" onClick={() => setView('register-students')}>Add students before assigning this test</button>
+              ) : (
+                <>
+                  <label className="flex min-h-8 items-center gap-2 text-sm">
+                    <input type="radio" name="assignmentRoster" checked={newTest.selectedStudentIds === null} onChange={() => setNewTest(current => ({ ...current, selectedStudentIds: null }))} />
+                    All active students ({students.length})
+                  </label>
+                  <label className="flex min-h-8 items-center gap-2 text-sm">
+                    <input type="radio" name="assignmentRoster" checked={newTest.selectedStudentIds !== null} onChange={() => setNewTest(current => ({ ...current, selectedStudentIds: [] }))} />
+                    Select students
+                  </label>
+                  {newTest.selectedStudentIds && (
+                    <div className="mt-2 max-h-48 overflow-y-auto rounded border border-gray-200 p-2">
+                      {students.map(student => (
+                        <label key={student.id} className="flex min-h-8 items-center gap-2 break-all text-sm">
+                          <input
+                            type="checkbox"
+                            checked={newTest.selectedStudentIds.includes(student.id)}
+                            onChange={event => setNewTest(current => ({
+                              ...current,
+                              selectedStudentIds: event.target.checked
+                                ? [...current.selectedStudentIds, student.id]
+                                : current.selectedStudentIds.filter(id => id !== student.id)
+                            }))}
+                          />
+                          {student.username}
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </fieldset>
+          )}
 
           <fieldset>
             <legend className="mb-2 text-sm font-medium text-gray-700">Problem selection</legend>
@@ -2068,13 +2430,15 @@ if (view === 'create-test' && user) {
             </div>
           </fieldset>
 
-          {testSelectionMode === 'random' && <section className="rounded-xl border border-gray-200 bg-gray-50 p-4 sm:p-5" aria-labelledby="random-criteria-heading">
+          {!catalogReady && <CatalogLoadStatus status={teacherCatalogStatus} onRetry={() => setTeacherCatalogStatus('idle')} />}
+
+          {catalogReady && testSelectionMode === 'random' && <section className="rounded-xl border border-gray-200 bg-gray-50 p-4 sm:p-5" aria-labelledby="random-criteria-heading">
             <h2 id="random-criteria-heading" className="font-semibold text-gray-900">Random problem filters</h2>
-            <p className="mt-1 text-sm text-gray-600">Every filter is optional. The selection is made securely when you create the test.</p>
+            <p className="mt-1 text-sm text-gray-600">Use the filters to narrow the draw. You’ll review the selected problems before assigning the test.</p>
             <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <div>
                 <label htmlFor="random-count" className="mb-1 block text-sm font-medium text-gray-700">Number of problems</label>
-                <input id="random-count" type="number" min={newTest.testType === 'target' ? 8 : 1} max={newTest.testType === 'target' ? 8 : 200} step="1" value={randomCriteria.count} disabled={newTest.testType === 'target'} onChange={event => setRandomCriteria({ ...randomCriteria, count: event.target.value })} className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2.5 disabled:bg-gray-100" />
+                <input id="random-count" type="number" min={requiredCount ?? 1} max={requiredCount ?? 200} step="1" value={randomCriteria.count} readOnly={requiredCount !== null} onChange={event => setRandomCriteria({ ...randomCriteria, count: event.target.value })} className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2.5 read-only:bg-gray-100" />
                 {newTest.testType === 'target' && <p className="mt-1 text-xs text-gray-500">One Target assignment creates four ordered stages of 2 problems each.</p>}
               </div>
               <div>
@@ -2101,19 +2465,19 @@ if (view === 'create-test' && user) {
             <p className="mt-4 text-sm text-gray-700" role="status" aria-live="polite">{randomEligibleCount} accessible problems match these filters. {randomEligibleCount < Number(randomCriteria.count) && 'Widen the filters to include enough problems.'}</p>
           </section>}
 
-          {testSelectionMode === 'manual' && <ProblemCatalogFilters demoMode={DEMO_MODE} filters={catalogFilters} options={catalogOptions} onChange={setCatalogFilters} />}
+          {catalogReady && testSelectionMode === 'manual' && <ProblemCatalogFilters demoMode={DEMO_MODE} filters={catalogFilters} options={catalogOptions} onChange={setCatalogFilters} />}
 
-          {testSelectionMode === 'manual' && <>
+          {catalogReady && testSelectionMode === 'manual' && <>
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-base font-semibold text-gray-800">Choose problems</h2>
-            <p className="text-sm text-gray-600" role="status" aria-live="polite">{newTest.problemIds.length} selected{newTest.testType === 'target' ? ' · 8 required · split into 4 stages' : ' · 200 maximum'}</p>
+            <p className="text-sm text-gray-600" role="status">{newTest.problemIds.length}{requiredCount !== null ? ` of ${requiredCount}` : ''} selected</p>
           </div>
           <p className="-mt-4 text-xs text-gray-600">
-            Sprint can include 1–200 problems. Target includes 8 problems, assigned as four ordered 2-question tests; students must submit each stage before the next unlocks. Source identifies where a problem came from and does not limit which test type can use it. Filters only change which items are shown; selected problem IDs remain in this assignment.
-            {hiddenSelectedProblemCount > 0 && ` ${hiddenSelectedProblemCount} selected problem${hiddenSelectedProblemCount === 1 ? ' is' : 's are'} currently hidden by the filters.`}
+            Open a group to see its problems. Your selections stay checked when you change filters.
+            {hiddenSelectedProblemCount > 0 && ` ${hiddenSelectedProblemCount} of your selected problems ${hiddenSelectedProblemCount === 1 ? 'is' : 'are'} hidden by the current filters.`}
           </p>
           </>}
-          {testSelectionMode === 'manual' && <div className="max-h-96 overflow-y-auto border rounded-lg p-4 space-y-1" role="region" aria-label="Problem selection">
+          {catalogReady && testSelectionMode === 'manual' && visibleCatalogProblems.length > 0 && <div className="max-h-96 overflow-y-auto border rounded-lg p-4 space-y-1" role="region" aria-label="Problem selection">
             {(() => {
               const byFolder = {};
               for (const p of visibleCatalogProblems) {
@@ -2132,71 +2496,69 @@ if (view === 'create-test' && user) {
                   return next;
                 });
                 const folderProbs = byFolder[fname];
-                const folderIds = folderProbs.map(p => p.id);
-                const allSelected = folderIds.length > 0 && folderIds.every(id => newTest.problemIds.includes(id));
-                const someSelected = folderIds.some(id => newTest.problemIds.includes(id));
-                const toggleFolderSelection = (e) => {
-                  e.stopPropagation();
-                  if (allSelected) {
-                    setNewTest({ ...newTest, problemIds: newTest.problemIds.filter(id => !folderIds.includes(id)) });
-                  } else {
-                    const nextIds = [...new Set([...newTest.problemIds, ...folderIds])];
-                    if (nextIds.length > 200) {
-                      setCreateTestError('Sprint tests can include at most 200 problems. Deselect some items or choose a smaller folder selection.');
-                      return;
-                    }
-                    setNewTest({ ...newTest, problemIds: nextIds });
-                    setCreateTestError('');
-                  }
-                };
+                const eligibleIds = folderProbs.filter(problem => !needsImageDescription(problem)).map(problem => problem.id);
+                const unselectedIds = eligibleIds.filter(id => !selectedIds.has(id));
+                const selectedInGroup = eligibleIds.length - unselectedIds.length;
+                const groupIsSelected = eligibleIds.length > 0 && unselectedIds.length === 0;
                 return (
                   <div key={fname} className="border border-gray-200 rounded-lg overflow-hidden">
-                    <div className="w-full flex items-center px-4 py-2.5 bg-gray-50 hover:bg-gray-100">
-                      <input
-                        type="checkbox"
-                        checked={allSelected}
-                        ref={el => { if (el) el.indeterminate = someSelected && !allSelected; }}
-                        onChange={toggleFolderSelection}
-                        onClick={(e) => e.stopPropagation()}
-                        aria-label={`Select all problems in ${fname}`}
-                        className="flex-shrink-0 mr-2"
-                      />
-                      <button
-                        type="button"
-                        onClick={toggle}
-                        aria-expanded={isExpanded}
-                        aria-controls={folderPanelId}
-                        className="flex-1 flex items-center justify-between text-left font-semibold text-gray-700 text-sm"
-                      >
-                        <span>{fname}</span>
+                    <button
+                      type="button"
+                      onClick={toggle}
+                      aria-expanded={isExpanded}
+                      aria-controls={folderPanelId}
+                      className="flex w-full items-center justify-between gap-4 bg-gray-50 px-4 py-2.5 text-left text-sm font-semibold text-gray-700 hover:bg-gray-100"
+                    >
+                      <span>{fname}</span>
+                      <span className="flex shrink-0 items-center gap-2">
+                        <span className="font-normal text-gray-600">{selectedInGroup} / {folderProbs.length} selected</span>
                         <span className="text-gray-400" aria-hidden="true">{isExpanded ? '▼' : '▶'}</span>
-                      </button>
-                    </div>
+                      </span>
+                    </button>
                     <div id={folderPanelId} hidden={!isExpanded} className="border-t border-gray-200 p-3 space-y-2">
+                      {isExpanded && <>
+                        {eligibleIds.length > 1 && <button
+                          type="button"
+                          disabled={!groupIsSelected && newTest.problemIds.length + unselectedIds.length > selectionLimit}
+                          onClick={() => setNewTest(current => ({
+                            ...current,
+                            problemIds: groupIsSelected
+                              ? current.problemIds.filter(id => !eligibleIds.includes(id))
+                              : [...new Set([...current.problemIds, ...eligibleIds])],
+                          }))}
+                          className="min-h-9 rounded px-2 text-sm font-semibold text-[#2a61ba] hover:bg-blue-50 disabled:opacity-50"
+                        >
+                          {groupIsSelected ? 'Deselect' : 'Select'} all {eligibleIds.length} eligible problems shown
+                        </button>}
                         {folderProbs.map(p => {
-                    const metadata = getCatalogMetadata(p, DEMO_MODE);
+                          const metadata = getCatalogMetadata(p, DEMO_MODE);
+                          const needsDescription = needsImageDescription(p);
+                          const selected = selectedIds.has(p.id);
                           return <label key={p.id} className="flex gap-3 text-sm items-center cursor-pointer hover:bg-gray-50 -mx-1 px-2 py-1.5 rounded">
                             <input
                               type="checkbox"
-                              checked={newTest.problemIds.includes(p.id)}
-                              disabled={!newTest.problemIds.includes(p.id) && newTest.problemIds.length >= 200}
-                              onChange={(e) =>
-                                setNewTest({
-                                  ...newTest,
-                                  problemIds: e.target.checked
-                                    ? [...newTest.problemIds, p.id]
-                                    : newTest.problemIds.filter(id => id !== p.id)
-                                })
-                              }
+                              checked={selected}
+                              disabled={!selected && (needsDescription || newTest.problemIds.length >= selectionLimit)}
+                              onChange={event => {
+                                const checked = event.target.checked;
+                                setNewTest(current => ({
+                                  ...current,
+                                  problemIds: checked
+                                    ? [...current.problemIds, p.id]
+                                    : current.problemIds.filter(id => id !== p.id)
+                                }));
+                              }}
                               className="flex-shrink-0"
                             />
                             <span className="flex-1 min-w-0 text-gray-700">
                               <span className="font-medium">{p.source || `Problem #${p.id}`}</span>
                               <span className="ml-2 text-gray-600">Year {metadata.year || '—'} · Level {metadata.level || '—'} · Round {metadata.round || '—'}</span>
                               <span className="text-[#2a61ba] font-medium ml-2">Elo {metadata.elo}</span>
+                              {needsDescription && <span className="ml-2 text-amber-900">Image description required</span>}
                             </span>
                           </label>
                         })}
+                      </>}
                     </div>
                   </div>
                 );
@@ -2204,17 +2566,18 @@ if (view === 'create-test' && user) {
             })()}
           </div>}
 
-          {testSelectionMode === 'manual' && visibleCatalogProblems.length === 0 && (
+          {catalogReady && testSelectionMode === 'manual' && visibleCatalogProblems.length === 0 && (
             <p className="rounded-lg border border-gray-200 bg-gray-50 p-4 text-sm text-gray-600" role="status">No problems match these filters.</p>
           )}
 
+          {requiredCount !== null && selectedCount !== requiredCount && <p className="text-sm text-gray-700">Choose exactly {requiredCount} questions for this format.</p>}
           {createTestError && <p className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">{createTestError}</p>}
           <button
             type="submit"
-            disabled={(testSelectionMode === 'manual' && (newTest.problemIds.length === 0 || (newTest.testType === 'target' && newTest.problemIds.length !== 8))) || (testSelectionMode === 'random' && !randomSelectionValid) || !newTest.name.trim() || !newTest.dueDate || !Number.isInteger(Number(newTest.timeLimit)) || Number(newTest.timeLimit) < 1 || Number(newTest.timeLimit) > 240}
+            disabled={!canReview}
             className="w-full bg-[#2a61ba] hover:bg-[#20529f] disabled:cursor-not-allowed disabled:opacity-50 text-white py-3 rounded-lg font-medium"
           >
-            Create Test
+            Review assignment
           </button>
         </form>
       </div>
@@ -2222,16 +2585,19 @@ if (view === 'create-test' && user) {
   );
 }
 
-if (view === 'manage-teachers' && user?.role === 'admin' && !DEMO_MODE) {
-  return <ManagedTeachers api={api} onBack={() => setView('admin-dashboard')} />;
+if (activeProblemId && user && !user.must_change_password && (user.role === 'teacher' || user.role === 'admin')) {
+  return <DeferredScreen key={activeProblemId} onBack={closeProblemView}>
+    <ProblemDetailPage problemId={activeProblemId} api={api} token={token} onBack={closeProblemView} />
+  </DeferredScreen>;
 }
 
-if (activeProblemId && user && (user.role === 'teacher' || user.role === 'admin')) {
-  return <ProblemDetailPage problemId={activeProblemId} api={api} token={token} onBack={closeProblemView} />;
+if (view === 'manage-teachers' && user?.role === 'admin') {
+  return <ManagedTeachers api={api} onBack={() => setView('admin-dashboard')} />;
 }
 
 if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
   const isTeacherAdmin = user.role === 'teacher';
+  const catalogReady = !isTeacherAdmin || teacherCatalogStatus === 'ready';
   const visibleProblemIds = new Set(visibleCatalogProblems.map(problem => problem.id));
   const hiddenSelectedCount = selectedProblemIds.filter(id => !visibleProblemIds.has(id)).length;
   return (
@@ -2243,9 +2609,7 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
             {isTeacherAdmin ? 'Team Problem Bank' : 'Admin Portal'}
           </h1>
           <div className="flex flex-wrap gap-4">
-            {user.role === 'admin' && !DEMO_MODE && (
-              <button type="button" onClick={() => setView('manage-teachers')} className="text-sm text-[#2a61ba] hover:underline">Manage teachers</button>
-            )}
+            {user.role === 'admin' && <button type="button" onClick={() => setView('manage-teachers')} className="text-sm text-[#2a61ba] hover:underline">Manage teachers</button>}
             {isTeacherAdmin && (
               <button
                 onClick={() => setView('teacher-dashboard')}
@@ -2273,7 +2637,7 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
 
         {!isTeacherAdmin && (
           <button
-            onClick={() => setEditingProblem({ question: '', answer: '', image_url: '', source: '', year: '', level: '', round: '', problem_number: '', folder_id: null })}
+            onClick={() => setEditingProblem({})}
             className="mb-6 bg-[#2a61ba] text-white px-6 py-3 rounded-lg"
           >
             Add Problem
@@ -2281,120 +2645,18 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
         )}
 
         {editingProblem && (
-          <AccessibleDialog ariaLabel={editingProblem.id ? 'Edit problem' : 'Add problem'} onClose={() => setEditingProblem(null)} panelClassName="max-w-lg p-6">
-              <h4 className="text-xl font-bold mb-4 text-center">
-                {editingProblem.id ? 'Edit' : 'Add'} Problem
-              </h4>
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Question (LaTeX: $inline$ or $$display$$)</label>
-                  <textarea
-                    value={editingProblem.question}
-                    onChange={(e) =>
-                      setEditingProblem({ ...editingProblem, question: e.target.value })
-                    }
-                    className="w-full px-4 py-2 border rounded-lg min-h-[80px]"
-                    placeholder="e.g. What is $x^2 + 1$ when $x = 2$?"
-                    rows={3}
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Image / screenshot (optional)</label>
-                  {editingProblem.image_url ? (
-                    <div className="flex items-start gap-2">
-                      <img
-                        src={API_URL + editingProblem.image_url}
-                        alt="Problem"
-                        className="max-h-32 rounded border object-contain bg-gray-50"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setEditingProblem({ ...editingProblem, image_url: '' })}
-                        className="text-sm text-red-600 hover:underline"
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  ) : user.role === 'admin' ? (
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/gif,image/webp"
-                      onChange={async (e) => {
-                        const file = e.target.files?.[0];
-                        if (!file) return;
-                        const formData = new FormData();
-                        formData.append('image', file);
-                        try {
-                          const { data } = await api.post('/api/upload', formData, {
-                            headers: { 'Content-Type': 'multipart/form-data' }
-                          });
-                          setEditingProblem({ ...editingProblem, image_url: data.url });
-                        } catch (err) {
-                          alert(err.response?.data?.error || 'Upload failed');
-                        }
-                        e.target.value = '';
-                      }}
-                      className="w-full text-sm text-gray-600"
-                    />
-                  ) : (
-                    <p className="text-sm text-gray-500">Only administrators can add problem images.</p>
-                  )}
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Answer (number, fraction, or radical)</label>
-                  <input
-                    type="text"
-                    value={editingProblem.answer ?? ''}
-                    onChange={(e) =>
-                      setEditingProblem({ ...editingProblem, answer: e.target.value })
-                    }
-                    className="w-full px-4 py-2 border rounded-lg"
-                    placeholder="e.g. 42, 3/4, √2, √2/2, 2√3"
-                  />
-                </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <label className="block text-sm font-medium text-gray-700">Year
-                    <input type="number" min="1900" max="2100" value={editingProblem.year ?? ''} onChange={e => setEditingProblem({ ...editingProblem, year: e.target.value })} className="mt-1 w-full px-3 py-2 border rounded-lg" placeholder="2022" />
-                  </label>
-                  <label className="block text-sm font-medium text-gray-700">Level
-                    <input type="text" maxLength="50" value={editingProblem.level ?? ''} onChange={e => setEditingProblem({ ...editingProblem, level: e.target.value })} className="mt-1 w-full px-3 py-2 border rounded-lg" placeholder="Nationals" />
-                  </label>
-                  <label className="block text-sm font-medium text-gray-700">Round
-                    <input type="text" maxLength="50" value={editingProblem.round ?? ''} onChange={e => setEditingProblem({ ...editingProblem, round: e.target.value })} className="mt-1 w-full px-3 py-2 border rounded-lg" placeholder="Sprint" />
-                  </label>
-                  <label className="block text-sm font-medium text-gray-700">Problem number
-                    <input type="number" min="1" max="999" step="1" value={editingProblem.problem_number ?? ''} onChange={e => setEditingProblem({ ...editingProblem, problem_number: e.target.value })} className="mt-1 w-full px-3 py-2 border rounded-lg" placeholder="1" />
-                  </label>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Source (optional)</label>
-                  <input
-                    type="text"
-                    value={editingProblem.source ?? ''}
-                    onChange={(e) =>
-                      setEditingProblem({ ...editingProblem, source: e.target.value })
-                    }
-                    className="w-full px-4 py-2 border rounded-lg"
-                    placeholder="e.g. 2017 AMC 8, Contest Name"
-                  />
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={saveProblem}
-                    className="flex-1 bg-[#2a61ba] text-white py-2 rounded-lg"
-                  >
-                    Save
-                  </button>
-                  <button
-                    onClick={() => setEditingProblem(null)}
-                    className="flex-1 bg-gray-200 py-2 rounded-lg"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-          </AccessibleDialog>
+          <DeferredScreen onBack={() => setEditingProblem(null)}>
+            <ProblemEditor
+              problem={editingProblem}
+              api={api}
+              token={token}
+              onClose={() => setEditingProblem(null)}
+              onSaved={() => {
+                setEditingProblem(null);
+                loadUserData({ preserveView: true });
+              }}
+            />
+          </DeferredScreen>
         )}
 
         {problemToDelete != null && (
@@ -2419,8 +2681,10 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
           </AccessibleDialog>
         )}
 
-        <ProblemCatalogFilters demoMode={DEMO_MODE} filters={catalogFilters} options={catalogOptions} onChange={setCatalogFilters} />
+        {!catalogReady && <CatalogLoadStatus status={teacherCatalogStatus} onRetry={() => setTeacherCatalogStatus('idle')} />}
 
+        {catalogReady && <>
+        <ProblemCatalogFilters demoMode={DEMO_MODE} filters={catalogFilters} options={catalogOptions} onChange={setCatalogFilters} />
         {selectedProblemIds.length > 0 && (
           <div className="mt-4 bg-[#2a61ba]/10 border border-[#2a61ba]/30 rounded-xl p-4 mb-4 flex flex-wrap items-center gap-3">
             <span className="font-medium text-gray-800">{selectedProblemIds.length} selected</span>
@@ -2444,7 +2708,7 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
 
         <section className="mt-8" aria-labelledby="catalog-groups-heading">
           <div className="mb-4">
-            <h2 id="catalog-groups-heading" className="text-lg font-semibold text-gray-900">Browse by contest</h2>
+            <h2 id="catalog-groups-heading" className="text-lg font-semibold text-gray-900">Browse problem bank</h2>
           </div>
           <div className="space-y-4">
           {(() => {
@@ -2481,7 +2745,7 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
                     </button>
                   </div>
                   <div id={panelId} hidden={!expanded} className="overflow-x-auto">
-                    <table className="w-full text-sm">
+                    {expanded && <table className="w-full text-sm">
                       <thead className="bg-gray-50 text-left"><tr>
                         {!isTeacherAdmin && <th className="px-4 py-3 w-10"><span className="sr-only">Select</span></th>}
                         {!isTeacherAdmin && <th className="px-4 py-3">Question</th>}
@@ -2508,12 +2772,12 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
                           <td className="px-4 py-3">{metadata.elo}</td>
                           {!isTeacherAdmin && <td className="px-4 py-3 space-x-2 whitespace-nowrap">
                             <a href={`/problems/${problem.id}`} onClick={event => { event.preventDefault(); openProblemView(problem.id); }} className="text-[#2a61ba] hover:underline font-medium">See problem</a>
-                            {!problem.image_is_statement && <button type="button" onClick={() => setEditingProblem({ ...problem, image_url: problem.image_url ?? '', source: problem.source ?? '', year: problem.year ?? '', level: problem.level ?? '', round: problem.round ?? '', problem_number: problem.problem_number ?? '', folder_id: problem.folder_id ?? null })} className="text-[#2a61ba] hover:underline font-medium">Edit</button>}
+                            <button type="button" onClick={() => setEditingProblem(problem)} className="text-[#2a61ba] hover:underline font-medium">Edit</button>
                             <button type="button" onClick={() => setProblemToDelete(problem.id)} className="text-red-600 hover:underline font-medium">Delete</button>
                           </td>}
                         </tr>;
                       })}</tbody>
-                    </table>
+                    </table>}
                   </div>
                 </section>
               );
@@ -2521,6 +2785,7 @@ if ((view === 'admin-dashboard' || view === 'teacher-admin') && user) {
           })()}
           </div>
         </section>
+        </>}
       </div>
     </div>
   );

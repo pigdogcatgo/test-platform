@@ -7,8 +7,6 @@ export default function ProblemDetailPage({ problemId, api, token, onBack }) {
 
   useEffect(() => {
     let cancelled = false;
-    setProblem(null);
-    setError('');
     api.get(`/api/problems/${problemId}/view`)
       .then(({ data }) => {
         if (!cancelled) setProblem(data);
@@ -61,8 +59,8 @@ export default function ProblemDetailPage({ problemId, api, token, onBack }) {
           {problem && (
             <section className="mt-7 border-t border-gray-200 pt-6" aria-labelledby="problem-statement-title">
               <h2 id="problem-statement-title" className="text-base font-semibold text-gray-900">Problem statement</h2>
-              <div className="mt-3 text-[1.05rem] leading-8 text-gray-800">
-                <ProblemStatement problem={problem} token={token} />
+              <div className="mt-3 whitespace-pre-wrap text-[1.05rem] leading-8 text-gray-800">
+                <ProblemStatement problem={problem} token={token} eagerImage />
               </div>
             </section>
           )}

@@ -1,9 +1,8 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import LatexRenderer from './LatexRenderer';
-import OriginalProblemImage from './OriginalProblemImage';
 import ProblemImage from './ProblemImage';
 
-export default function ProblemStatement({ problem, token }) {
+function ProblemStatement({ problem, token, eagerImage = false }) {
   const statement = Boolean(problem.image_url && problem.image_is_statement);
   const [textOpen, setTextOpen] = useState(() => window.matchMedia('(max-width: 639px)').matches);
   return (
@@ -17,11 +16,15 @@ export default function ProblemStatement({ problem, token }) {
       ) : (
         <div className="whitespace-pre-wrap"><LatexRenderer text={problem.question} /></div>
       )}
-      {statement ? (
-        <OriginalProblemImage url={problem.image_url} token={token} />
-      ) : (
-        problem.image_url && <ProblemImage url={problem.image_url} token={token} />
-      )}
+      <ProblemImage
+        url={problem.image_url}
+        alt={statement ? 'Original problem statement. A text version is available above.' : problem.image_alt}
+        token={token}
+        statement={statement}
+        eager={eagerImage}
+      />
     </>
   );
 }
+
+export default memo(ProblemStatement);
