@@ -2394,7 +2394,9 @@ if (view === 'create-test' && user) {
                   </label>
                   {newTest.selectedStudentIds && (
                     <div className="mt-2 max-h-48 overflow-y-auto rounded border border-gray-200 p-2">
-                      {students.map(student => (
+                      {[...students].sort((a, b) =>
+                        a.username.localeCompare(b.username, 'en', { sensitivity: 'base', numeric: true })
+                      ).map(student => (
                         <label key={student.id} className="flex min-h-8 items-center gap-2 break-all text-sm">
                           <input
                             type="checkbox"
